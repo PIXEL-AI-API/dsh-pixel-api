@@ -53,32 +53,31 @@ https://github.com/PIXEL-AI-API/dsh-pixel-api#v0.1.0
 - **点「退出登录」会通知主站注销该会话**，不是只删本地记录。
 - **所有发往主站的请求拒绝重定向**，避免带凭据的请求被转发到其他地址。
 - 发往主站的数据：分组与模型列表、账号余额等账户信息；对话内容经主站转发给所选模型。插件不会上传你的本地文件或会话记录。
-- **回传不新增外发数据**：回传的令牌和签名（Gemini 思考签名、GPT 加密推理）都来自主站本身在回复里带回的数据，插件只是原样存下来、下一轮再发回主站，不会向主站或任何第三方发送额外内容。GPT 加密推理回传默认关闭。
+- **回传不新增外发数据**：回传的令牌和签名（Gemini 思考签名、GPT 加密推理）都来自主站本身在回复里带回的数据，插件只是原样存下来、下一轮再发回主站，不会向主站或任何第三方发送额外内容。GPT 加密推理回传默认自动开启，并在跨上游账号失败时自动剥离重发，无需手动配置。
 - **登录安全与人机验证兼容**：兼容主站的 RSA-OAEP 密码加密（含长密码 v2 混合加密信封）、429 登录限流 `Retry-After`、两步验证 `methods` 校验（仅启用 Passkey 或被锁定时直接给出明确提示），以及主站自研 LocalCaptcha（PoW 自动计算，风控升级为拼图滑块时交由用户在设置页手动拖动完成）。
-- **prompt_cache_key**：OpenAI / Codex / Grok 系列模型（`gpt-`、`chatgpt-`、`codex-`、`o1`–`o9`、`computer-use-`、`grok-`，含 `provider/` 前缀）的请求会带上 DSH 的会话编号作为 `prompt_cache_key`（截断到 64 个字符），主站透传给上游用于命中提示缓存。它只是一个会话标识，不含任何对话内容；其余模型不发送。
+- **会话粘性与提示缓存标识**：所有模型请求都会带上 `x-deepseek-harness-session-id` 请求头供主站做上游账号池会话粘性；OpenAI / Codex / Grok 系列模型（`gpt-`、`chatgpt-`、`codex-`、`o1`–`o9`、`computer-use-`、`grok-`，含 `provider/` 前缀）还会带上 DSH 会话编号作为 `prompt_cache_key`（截断到 64 个字符）。它们都只是会话标识，不含任何对话内容。
 - 除主站外，插件只在你点「检查更新」时访问插件的 Git 仓库（GitHub），用 git 读取版本标签（即 `git ls-remote --tags`，走你的 git 代理设置；git 不可用时改用 HTTPS 读取同样的信息），不发送任何账户、会话或本地数据。平时不会自动联网检查。
 - 调试日志默认关闭。在插件配置里设 `debug: true`（或设环境变量 `PIXEL_API_DEBUG=1`）后，会在 `~/.dsh/pixel-api/debug.log` 记录执行步骤与 HTTP 状态码，**不含令牌、Cookie、密码或响应内容**，文件超过 512 KB 自动换新。
 
 ## 支持的能力
 
-- **文本与工具调用**：标准的对话、多轮工具调用、思考内容回传。工具结果按 OpenAI 的 `tool` 消息发送，紧跟在发起调用的那条回复之后；工具结果里的图片随后以一条 user 消息附上。兼容 Harness 0.3.0 的 `developer` 角色消息（按会话内 `system` 消息转发，跳过工具变更元信息块）。
-- **图片输入**：带图片的消息按 OpenAI `image_url` 数据 URL 发给主站，由主站转发给所选分组的上游模型。能否被理解取决于该分组背后的模型是否支持视觉；只支持文本的模型会由上游自己报错，错误信息原样显示。图片先按 Harness 的附件策略归一化（默认上限 1M 像素、约 1.5 MB），目标结构同时兼容 Harness 0.2（`maxBytes`）与 0.3（`maxImageBytes` / `imageTargetBytes` 及 `imageRequestTarget`），过旧的历史图片可能被替换成占位文字而不是让整次请求失败。
-- **推理等级**：模型菜单底部提供 `Minimal / Low / Medium / High / Xhigh / Max` 六档，选中后以 `reasoning_effort` 字段发给主站，由主站转换成各上游模型的格式（Claude 的 `output_config.effort`、Gemini 的 `thinkingConfig`、OpenAI 直传）。**不选则不发该字段**，由上游使用自己的默认强度。各分组背后的实际模型由主站决定，因此档位对所有分组统一显示；不支持思考的模型由上游自行报错。
-- **上下文窗口**：插件为每个 PIXEL 模型向 Harness 声明上下文窗口，Harness 据此决定何时自动压缩历史，以及会话中途能否切换到该模型。主站不提供各模型的实际上限，**默认按 272,000 token 计算**；在 **设置 → PIXEL API → 上下文窗口** 可以改默认值，也可以按模型单独设置（每行 `模型 ID = token 数`，以 `*` 结尾按前缀匹配，如 `gemini-* = 1048576`；精确 ID 优先，较长前缀优先，不区分大小写），从下一次请求起生效。设置页只接受大于 65,536 的值：Harness 压缩默认预留 65,536 token 的余量，窗口不大于它时会拒绝切换到该模型；直接在配置文件里写了更小的值，插件按 65,537 声明。宁可设小：设大了，历史超出上游真实上限时请求会失败。
+- **文本与工具调用**：标准的对话、多轮工具调用、思考内容回传。工具结果按 OpenAI 的 `tool` 消息发送，紧跟在发起调用的那条回复之后；无参工具调用的空参数自动规范化为 `{}`；工具结果里的图片随后以一条 user 消息附上。声明 `systemPromptUpdate: 'in-history'` 保护对话中途的 Prompt Cache 前缀，并兼容 Harness 0.3.0 的 `developer` 角色消息（按会话内 `system` 消息转发，跳过工具变更元信息块）。
+- **图片输入与自动卸载**：带图片的消息按 OpenAI `image_url` 数据 URL 发给主站，由主站转发给所选分组的上游模型。图片按 Harness 附件策略归一化（默认上限 1M 像素、约 1.5 MB），同时兼容 Harness 0.2（`maxBytes`）与 0.3（`maxImageBytes` / `imageTargetBytes` 及 `imageRequestTarget`）；单次请求内联图片总 Base64 体积超过 20 MiB 时，插件自动返回 `IMAGE_OFFLOAD_REQUIRED` 触发 Harness 卸载最早的历史截图并无感重试，避免长会话撞上 413 报错；工作区存在本地图片路径时一并附带只读句柄方便工具访问。
+- **推理等级**：模型菜单底部提供 `Minimal / Low / Medium / High / Xhigh / Max` 六档，选中后以 `reasoning_effort` 字段发给主站，由主站转换成各上游模型的格式（Claude 的 `output_config.effort`、Gemini 的 `thinkingConfig`、OpenAI 直传）。**不选则不发该字段**，由上游使用自己的默认强度；若选中了档位但所选模型不支持 `reasoning_effort` 并被上游 400 拒绝，插件会自动剥离该字段静默重发一次。
+- **上下文窗口（零配置自动识别）**：插件按主流模型家族内置上下文容量（如 Gemini 2/3/4 为 1M、Claude 4.6/5 为 1M、Claude 4.5 及更早为 200K、GPT-5 为 400K、GPT-5.4/6 为 272K、GPT-4o / DeepSeek V3 为 128K、o1/o3/o4 为 200K，其余未知模型默认 272K），无需手动配置；遇到实际更紧的上游窗口时，Harness 内置压缩也会捕获 `CONTEXT_WINDOW_EXCEEDED` 自动压缩重试。旧配置里手动写过 `contextWindow` / `contextWindows` 的用户仍完全向后兼容。
 - **用量与缓存**：按主站返回的 `prompt_tokens_details` 分别记录缓存读取、缓存写入和未命中的输入，客户端的缓存命中率由此计算；0.2.2 及更早版本把缓存一律记为 0，客户端总显示 0%。上游报告了推理 token（`completion_tokens_details.reasoning_tokens`，含 Gemini、OpenAI 与新版主站映射的 Claude `thinking_tokens`）时，一并记为这一轮输出里的推理用量。已经记录的历史轮次不会改变，从更新后的请求开始生效。
-- **回传（Gemini 签名 / GPT 加密推理）**：主站在回复里带回的"回传数据"会被插件记在这一轮助手消息上，下一次请求再随这一轮发回主站，让多轮工具调用保持原生保真度。
-  - **Gemini**：每个工具调用的思考签名（`thought_signature`）回到对应的工具调用上，整轮的回传令牌（`new_api_gemini_replay`）回到助手消息上。**自动启用**。
-  - **GPT 加密推理**（`new_api_openai_replay`）：默认关闭，在 **设置 → PIXEL API → GPT 加密推理回传** 里开启。开启后 GPT 模型在工具调用的每一步会带回上一步的加密推理，推理更连贯。
-    - **风险**：主站只认产生这段加密推理的上游账号。如果同一分组有多个渠道、而主站没有对 `/pg/chat/completions` 配置渠道亲和，请求一旦换到别的账号就会失败（主站回 400 `invalid_encrypted_content`，不换渠道重试），这个会话后面的请求也会跟着失败；关掉开关即可恢复。确认分组只有一个渠道、或主站已配置亲和后再开。
-  - 只有同一分组、同一模型、且这一轮的文本和工具调用没有变化时才回传；对不上（换了分组或模型、历史被改）就当普通历史发送，不会报错。回传数据来自主站本身的回复，不是外部账号的加密内容也不是插件新造的数据，只在回传不可用时静默退回普通历史。
+- **回传（Gemini 签名 / GPT 加密推理，全自动自愈）**：主站在回复里带回的"回传数据"会被插件记在这一轮助手消息上，下一次请求再随这一轮发回主站，让多轮工具调用保持原生保真度。
+  - **Gemini**：每个工具调用的思考签名（`thought_signature`）回到对应的工具调用上，整轮的回传令牌（`new_api_gemini_replay`）回到助手消息上，**自动启用**。
+  - **GPT 加密推理**（`new_api_openai_replay`）：**默认自动启用并带跨账号自愈**。同一上游账号或命中粘性时直接享受连贯的加密推理；如果多渠道分组换到别的账号导致主站返回 `invalid_encrypted_content`，插件会立刻剥离被拒的加密块静默重发一次，并在后续轮次自动跳过该旧块，不会卡死会话。如确需彻底关闭，仍可在 `cordis.patch.yml` 里显式设 `openaiReasoningReplay: false`。
+  - 只有同一分组、同一模型、且这一轮的文本和工具调用没有变化时才回传；对不上（换了分组或模型、历史被改）就当普通历史发送，不会报错。
 - **Claude 提示缓存**：模型名含 `claude` 时，插件在**最后一条工具定义（`tools`）**、**系统提示**和**最后一条对话消息**上各加一个 Anthropic 缓存断点（`cache_control: ephemeral`，最多 3 个断点，不超 Anthropic 4 个上限）。主站的 chat→Claude 转换会完整保留这三处断点，让庞大的工具定义区与重复对话前缀命中缓存、降低费用。只标系统提示里非空的文本、以及最后一条非空的对话消息（最后一条只有图片时顺延到前一条）。非 Claude 模型的请求体不受影响。
 - **错误分类**：主站和上游的错误按 Harness 的错误码上报，Harness 据此决定要不要自动重试：
-  - **自动重试**（Harness 默认最多 5 次，间隔逐次加长）：`SERVER`（主站或上游 5xx：服务不可用、过载、超时、网关错误、审核服务暂不可用 `moderation_unavailable` / `moderation_invalid_result`、请求插件异常 `request_plugin_failed`、模型暂时无可用渠道 `model_not_available` 或 503 `model_not_found`）、`RATE_LIMIT`（429 限流；主站带了 `Retry-After` 就按它等待，要求等待超过 10 秒时不自动重试，稍后手动重发即可）、`EMPTY_RESPONSE`（上游回了空回复），以及连不上主站（`TRANSPORT`）、流长时间没有数据（`TIMEOUT`）。
+  - **自动重试**（Harness 默认最多 5 次，间隔逐次加长）：`SERVER`（主站或上游 5xx：服务不可用、过载、超时、网关错误、审核服务暂不可用 `moderation_unavailable` / `moderation_invalid_result`、请求插件异常 `request_plugin_failed`、模型暂时无可用渠道 `model_not_available` 或 503 `model_not_found`）、`RATE_LIMIT`（429 限流；主站带了 `Retry-After` 就按它等待，要求等待超过 10 秒时不自动重试，稍后手动重发即可）、`EMPTY_RESPONSE`（上游回了空回复）、`TRANSPORT`（连不上主站、网络中断或 SSE 流未收到 `[DONE]` 提前断流），以及流长时间没有数据（`TIMEOUT`）。
   - **不重试，需要你处理**：
     - `QUOTA`：钱包余额不足时去充值；分组单人每日或总额度、次数用完时（`room_member_limit_exceeded`，虽是 429，等一会儿也不会恢复），等额度重置或联系分组。
-    - `PRICE_CONFIRMATION_REQUIRED`：分组倍率或模型价格上调待确认（`group_ratio_changed` / `model_price_changed`），可直接在 **设置 → PIXEL API** 确认新价格后重发。
+    - `PRICE_CONFIRMATION_REQUIRED`：分组倍率或模型价格上调待确认（`group_ratio_changed` / `model_price_changed`），报错会直接引导前往 **设置 → PIXEL API** 一键确认新价格后重发。
     - `SESSION_BLOCKED`：上游封锁了当前会话，新开会话再发；在原会话里重试会一直失败。
-    - `INVALID_ENCRYPTED_CONTENT`：加密推理或会话续传状态因切换上游账号失效（`invalid_encrypted_content` 等），新开会话或关闭「GPT 加密推理回传」即可恢复。
+    - `INVALID_ENCRYPTED_CONTENT`：未带回传令牌仍被上游拒绝会话续传状态时上报（携带了 `new_api_openai_replay` 的情况已自动剥离重发自愈）。
     - `UNKNOWN_MODEL`：所选分组未配置或未提供该模型（404 `model_not_found`），请切换其他模型或刷新分组列表。
     - `ACCESS_DENIED`：分组拒绝该账号（被拉黑、暂未开放、触发价格/倍率上限等），按主站给的原因处理，或联系分组。这类 403 不报 `AUTH`：Harness 聊天界面遇到 `AUTH` 只显示通用提示，看不到主站给的原因。
     - `AUTH`：只在登录确实失效时出现（主站拒绝续期会话，或续期后主站仍回 401），到设置页重新登录。续期时连不上主站或主站出错不算失效，按 `TRANSPORT`、`SERVER`、`RATE_LIMIT` 报告并自动重试。
@@ -87,7 +86,7 @@ https://github.com/PIXEL-AI-API/dsh-pixel-api#v0.1.0
     - `CONTENT_REFUSED`：上游或主站按内容安全/敏感词/插件拦截策略拒绝（`finish_reason: content_filter`，以及 `content_policy_violation`、`prompt_blocked`、`sensitive_words_detected`、`request_rejected`、`response_rejected` 等），与 Harness 0.2.2-rc.4 起 DeepSeek 拒答的错误码一致。
     - `UNSUPPORTED_CONTENT`：输入类型不被当前审核或通道支持（如 `moderation_unsupported_input`）。
     - `INVALID_REQUEST`：其余请求错误（400、413 如 `moderation_input_limit_exceeded` 等），主站原文照常显示。
-  - **流中报错同样识别**：回复已经开始输出、主站才在流里报错时（`error` 帧，后面带不带 `[DONE]` 都一样），按上面同样分类，不会被当成连接中断（`STREAM_CLOSED`）、空回复或正常结束；已输出的内容和用量照常记录。
+  - **流中报错同样识别**：回复已经开始输出、主站才在流里报错时（`error` 帧，后面带不带 `[DONE]` 都一样），按上面同样分类，不会被当成连接中断、空回复或正常结束；已输出的内容和用量照常记录。
   - 每个失败都带主站的请求编号（响应头 `X-Oneapi-Request-Id`，记在错误的 `requestId` 里），反馈问题时提供它，便于在主站日志里定位。
 
 ## 限制
@@ -104,7 +103,7 @@ https://github.com/PIXEL-AI-API/dsh-pixel-api#v0.1.0
 
 - `test/check-context.mjs`：用真实的 Harness `LlmRuntime` 加载插件，检查上下文窗口声明（含 65,537 下限）、按模型覆盖、设置页即时修改、错误分类（HTTP 错误与流中报错帧对应的错误码、`Retry-After`、请求编号）、会话续期失败的处理（连不上主站或 5xx 时保留登录并定时重试，主站明确拒绝时才退出登录；轮换后的新会话写不进本机凭据库时报 `NO_CREDENTIAL_STORE`，不当作会话失效、不计入登录退避）、主站接口调用的超时（登录、两步验证、续期、退出登录在连接或读正文时卡住，都按时结束并报「连接超时」，超时不计入登录退避，每个 `/api/*` 请求都带超时信号）、工具结果的发送格式（`tool` 消息、图片随后附上、空的 system 消息不发送）、各类上游的缓存用量与推理 token 映射、回传数据的捕获与回发（Gemini 签名与令牌、GPT 加密推理，含经真实 `BlockAssembler` 组装后从会话日志读回的往返），以及登录与模型来源的几种情形：两步验证中途返回、分组名称或倍率变化后重新登记模型来源、运行时没有附件服务时纯文本照常请求、后台续期进行中对话收到 401（只清掉被拒的那个令牌）。桌面版运行时下用 `ELECTRON_RUN_AS_NODE=1 "<DeepSeek Harness.exe>" test/check-context.mjs` 运行；能直接解析 `@deepseek-ai/*` 包的环境用 `node test/check-context.mjs`。
 - `test/check-update.mjs`：一键更新。用真实的 git 读本地临时仓库里的真实标签，用插件管理自带的来源校验判断更新目标，再用假的插件管理逐一模拟更新结果（更新中被移除、拒绝、需要重启、失败后恢复），不安装任何东西。运行方式同上，需要 PATH 里有 git。
-- `test/check-client.mjs`：在 vm 里执行 `client.js`，操作设置页：上下文窗口（默认收起；显示、校验、保存、恢复默认）、GPT 加密推理回传开关、插件版本（检查、确认、各状态显示）、退出登录确认、登录卡（字段校验、按密码凭据显示登录中、主站拒绝后的提示、两步验证输满 6 位自动提交、验证码被拒与「返回」）、登录会话保留但连不上主站时的界面、过期余额按登录会话各自动刷新一次、减少动态效果时一次性动画照常结束，以及两栏模型选择器（分组名与倍率拆分、键盘、读屏属性、加载中提示、推理等级、英文文案）。`node test/check-client.mjs`。
+- `test/check-client.mjs`：在 vm 里执行 `client.js`，操作精简后的设置页（插件版本检查/确认/各状态、退出登录确认、密码与短信登录卡、交互式滑块验证、涨价确认卡、两步验证与「返回」、会话保留断网界面、过期余额刷新、一次性动画兜底）以及增强版两栏模型选择器（筛选/排序、收藏星标、推荐指标、异常横幅、暂未开放提示、键盘与读屏属性、DSH 0.3 可续聊子代理、全量英文文案）。`node test/check-client.mjs`。
 - `test/check-load.mjs`、`test/check-fallback.mjs`：配置解析与图片缩放。
 
 ## 停用

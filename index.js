@@ -89,13 +89,19 @@ const {
   contentHasImage,
   CONTEXT_WINDOW_EXCEEDED_CODE,
   EMPTY_RESPONSE_CODE,
+  IMAGE_OFFLOAD_REQUIRED_CODE,
   isContextWindowExceededError,
   isQuotaExceededError,
   LlmAdapter,
   LlmError,
+  offloadedImageText,
   QUOTA_EXCEEDED_CODE,
+  requestImageHandleText,
+  requiredImageOffload,
+  resolveImageAttachmentAccess,
   ToolCallId,
 } = await hostImport('@deepseek-ai/dsh-llm', 'lib/index.js')
+const IMAGE_OFFLOAD_CODE = IMAGE_OFFLOAD_REQUIRED_CODE ?? 'IMAGE_OFFLOAD_REQUIRED'
 const { idleWatchdog, timeoutOf } = await hostImport('@deepseek-ai/dsh-timeout', 'lib/index.js')
 const { default: z } = await hostImport('@deepseek-ai/schemastery', 'lib/index.mjs')
 
@@ -151,11 +157,12 @@ const Profile = z.object({
   updatedAt: z.number().default(0),
 }).default({ ...EMPTY_PROFILE })
 
-// Context capacity declared for every PIXEL model unless an override names it.
-// The site publishes no per-model limit, so this is an assumption the user can
-// tune on the settings page. Harness compaction needs a declared capacity: a
-// route without one cannot be switched to mid-session
-// (MODEL_SWITCH_COMPACTION_FAILED) and never compacts automatically.
+// Fallback context capacity for unrecognized models. Known model families
+// resolve automatically via MODEL_CONTEXT_RULES; explicit YAML overrides in
+// `contextWindow` / `contextWindows` remain supported for backward
+// compatibility. Harness compaction needs a declared capacity: a route without
+// one cannot be switched to mid-session (MODEL_SWITCH_COMPACTION_FAILED) and
+// never compacts automatically.
 const DEFAULT_CONTEXT_WINDOW = 272_000
 
 // ---------------------------------------------------------------------------
@@ -322,10 +329,12 @@ export const Config = z.object({
   // Per-model context windows keyed by an exact model id or a `prefix*`
   // pattern (case-insensitive; exact beats prefix, longer prefix wins).
   contextWindows: z.dict(z.natural()).default({}).volatile(),
-  // Sends GPT's encrypted reasoning back with each later step. Off by default:
-  // the site accepts it only from the upstream account that produced it, so a
-  // group that spreads requests over several accounts fails them.
-  openaiReasoningReplay: z.boolean().default(false).volatile(),
+  // Sends GPT's encrypted reasoning back with each later step. On by default
+  // with automatic self-healing: if a multi-channel group rotates upstream
+  // accounts and returns invalid_encrypted_content, the adapter strips the
+  // rejected token, retries transparently once, and skips that token on later
+  // turns. Explicit `false` in cordis.patch.yml still disables passback.
+  openaiReasoningReplay: z.boolean().default(true).volatile(),
   // Settings page "刷新" bumps this; the host refetches profile + groups.
   refreshAt: z.number().default(0).volatile(),
   // Settings page "退出登录" bumps this; the host revokes the site session.
@@ -588,13 +597,54 @@ function routeSignature(routes) {
 
 const isContextWindow = (value) => Number.isSafeInteger(value) && value > 0
 
-// The smallest capacity ever declared, the settings page's own minimum
-// (client.js MIN_CONTEXT_WINDOW): compaction-basic keeps 65536 tokens of
+// The smallest capacity ever declared: compaction-basic keeps 65536 tokens of
 // headroom, so a window at or under that never compacts and cannot be switched
 // to. The Config schema still accepts smaller numbers — refusing them there
 // would stop a profile that already holds one from loading — so the floor
 // applies where the window is declared.
 const MIN_CONTEXT_WINDOW = 65_537
+
+// Built-in capacity heuristics for known model families when no explicit YAML
+// override is configured. DSH's compaction-basic also catches
+// CONTEXT_WINDOW_EXCEEDED and auto-compacts + retries if an upstream channel
+// enforces a smaller window than published.
+const MODEL_CONTEXT_RULES = [
+  [/^gemini-(?:1\.5-(?:pro|flash)|2|3|4|flash|pro)/i, 1_048_576],
+  [/^claude-(?:opus-4-[6-9]|sonnet-4-[6-9]|(?:opus|sonnet|haiku|fable|mythos)-5|fable-|mythos)/i, 1_000_000],
+  [/^claude-/i, 200_000],
+  [/^gpt-4\.1/i, 1_047_576],
+  [/^gpt-5\.[45]-pro/i, 1_050_000],
+  [/^gpt-(?:5\.[4-9]|6)/i, 272_000],
+  [/^gpt-5.*(?:chat-latest|spark)/i, 128_000],
+  [/^gpt-5/i, 400_000],
+  [/^codex-/i, 400_000],
+  [/^gpt-4(?:o|-turbo)/i, 128_000],
+  [/^o[134](?:$|[-_])/i, 200_000],
+  [/^deepseek-(?:v4|flash)/i, 1_000_000],
+  [/^deepseek/i, 128_000],
+  [/^grok-4\.3/i, 1_000_000],
+  [/^grok-4\.[5-9]/i, 500_000],
+  [/^grok-4/i, 256_000],
+  [/^grok-3/i, 131_072],
+  [/^kimi-k3/i, 1_048_576],
+  [/^kimi-k2/i, 262_144],
+  [/^glm-5\.[2-9]/i, 1_000_000],
+  [/^glm-(?:4\.7|5)/i, 200_000],
+  [/^glm-4/i, 128_000],
+  [/^minimax-m3/i, 1_000_000],
+  [/^minimax-m2/i, 204_800],
+  [/^qwen3/i, 262_144],
+  [/^qwq/i, 131_072],
+]
+
+function inferContextWindow(model) {
+  const raw = String(model ?? '').trim().toLowerCase()
+  const bare = raw.includes('/') ? raw.slice(raw.lastIndexOf('/') + 1) : raw
+  for (const [pattern, window] of MODEL_CONTEXT_RULES) {
+    if (pattern.test(bare)) return window
+  }
+  return DEFAULT_CONTEXT_WINDOW
+}
 
 // Capacity declared for one model id: the configured one, raised to the floor.
 function contextWindowFor(model, defaultWindow, overrides) {
@@ -602,9 +652,10 @@ function contextWindowFor(model, defaultWindow, overrides) {
 }
 
 // Configured capacity for one model id: an exact override, else the longest
-// matching `prefix*` override, else the configured default. Unusable entries
-// are skipped rather than reported — resolveModel runs before every request,
-// and an invalid capacity would fail each one with INVALID_MODEL_CONTEXT.
+// matching `prefix*` override, else an explicit non-default `contextWindow`,
+// else automatic model-family inference. Unusable entries are skipped rather
+// than reported — resolveModel runs before every request, and an invalid
+// capacity would fail each one with INVALID_MODEL_CONTEXT.
 function configuredContextWindow(model, defaultWindow, overrides) {
   const id = String(model).toLowerCase()
   let prefixWindow
@@ -624,7 +675,8 @@ function configuredContextWindow(model, defaultWindow, overrides) {
     }
   }
   if (prefixWindow !== undefined) return prefixWindow
-  return isContextWindow(defaultWindow) ? defaultWindow : DEFAULT_CONTEXT_WINDOW
+  if (isContextWindow(defaultWindow) && defaultWindow !== DEFAULT_CONTEXT_WINDOW) return defaultWindow
+  return inferContextWindow(model)
 }
 
 const REFS = {
@@ -707,9 +759,13 @@ const TOOL_RESULT_IMAGES_LABEL = 'Attached image(s) from tool result:'
 // Request-image budget: the attachment store takes a target size and a byte
 // bound, not a pixel budget. Width/height come from the source aspect ratio
 // scaled to fit IMAGE_MAX_PIXELS, which is what the shipped pi-ai adapter does.
+// MAX_REQUEST_IMAGE_BYTES caps total inline base64 image payload per request
+// (20 MiB, matching shipped pi-ai/deepseek adapters) so dsh-compaction-image-
+// offload can automatically offload the oldest images instead of hitting 413.
 const IMAGE_MAX_PIXELS = 1_048_576
 const IMAGE_MAX_BYTES = 1_500_000
 const IMAGE_FALLBACK_EDGE = 1024
+const MAX_REQUEST_IMAGE_BYTES = 20 * 1024 * 1024
 
 function imageTarget(ref) {
   const width = Number(ref?.width)
@@ -736,13 +792,86 @@ function imageTarget(ref) {
   }
 }
 
-// One retained image as an OpenAI `image_url` part. A data URL, because the
-// site's relay forwards it verbatim to the upstream model.
-async function imageUrlPart(block, images) {
+// Fallback base64 total-byte offload calculator when an older runtime omits
+// `requiredImageOffload` from `@deepseek-ai/dsh-llm`.
+function fallbackRequiredImageOffload(messages, maxBytes, versionBytes) {
+  const lengths = []
+  for (const message of messages) {
+    for (const block of message.content ?? []) {
+      if (block.type === 'image' && block.offloaded !== true) {
+        lengths.push(Math.ceil(versionBytes(block) / 3) * 4)
+      }
+    }
+  }
+  let total = lengths.reduce((sum, n) => sum + n, 0)
+  let offload = 0
+  while (total > maxBytes && offload < lengths.length) {
+    total -= lengths[offload]
+    offload += 1
+  }
+  return offload
+}
+
+function offloadedPlaceholder(block, images) {
+  const access = images.access?.(block.attachment)
+  if (access !== undefined && typeof offloadedImageText === 'function') {
+    return offloadedImageText(block.attachment, access)
+  }
+  return OFFLOADED_IMAGE_TEXT
+}
+
+// One retained image as OpenAI content part(s): optional handle text when a
+// local readonly workspace path is available, plus the `image_url` data URL.
+async function imageParts(block, images) {
   const version = await images.read(block.attachment)
-  return {
+  const access = images.access?.(block.attachment)
+  const urlPart = {
     type: 'image_url',
     image_url: { url: `data:${version.mediaType};base64,${Buffer.from(version.data).toString('base64')}` },
+  }
+  if (access !== undefined && typeof requestImageHandleText === 'function') {
+    return [{ type: 'text', text: requestImageHandleText(block.attachment, version, access) }, urlPart]
+  }
+  return [urlPart]
+}
+
+// Pre-read retained input images and enforce the per-request inline base64
+// byte budget before serializing. Throws IMAGE_OFFLOAD_REQUIRED so
+// dsh-compaction-image-offload can omit the oldest occurrences and retry.
+async function enforceImageBudget(messages, images) {
+  const retained = new Map()
+  for (const message of messages) {
+    if (message.role === 'system' || message.role === 'developer') continue
+    for (const block of message.content ?? []) {
+      if (block.type === 'image' && block.offloaded !== true) {
+        retained.set(block.attachment.attachmentId, block.attachment)
+      } else if (block.type === 'tool-result' && Array.isArray(block.content)) {
+        for (const inner of block.content) {
+          if (inner.type === 'image' && inner.offloaded !== true) {
+            retained.set(inner.attachment.attachmentId, inner.attachment)
+          }
+        }
+      }
+    }
+  }
+  if (retained.size === 0) return
+  const prepared = new Map()
+  for (const [id, ref] of retained) {
+    prepared.set(id, await images.read(ref))
+  }
+  const versionBytes = (block) => {
+    const version = prepared.get(block.attachment.attachmentId)
+    return Number.isSafeInteger(version?.bytes) ? version.bytes : (version?.data?.length ?? 0)
+  }
+  const offloadImages = typeof requiredImageOffload === 'function'
+    ? requiredImageOffload(messages, { representation: 'base64', maxBytes: MAX_REQUEST_IMAGE_BYTES }, versionBytes)
+    : fallbackRequiredImageOffload(messages, MAX_REQUEST_IMAGE_BYTES, versionBytes)
+  if (offloadImages > 0) {
+    throw new LlmError(
+      `pixel-api: request images exceed the ${MAX_REQUEST_IMAGE_BYTES}-byte base64 bound; ${offloadImages} more oldest occurrence(s) must be offloaded.`,
+      IMAGE_OFFLOAD_CODE,
+      { offloadImages },
+    )
   }
 }
 
@@ -759,10 +888,10 @@ async function serializeContent(blocks, images) {
     }
     if (block.type !== 'image') continue
     if (block.offloaded === true) {
-      parts.push({ type: 'text', text: OFFLOADED_IMAGE_TEXT })
+      parts.push({ type: 'text', text: offloadedPlaceholder(block, images) })
       continue
     }
-    parts.push(await imageUrlPart(block, images))
+    parts.push(...await imageParts(block, images))
   }
   // An image-only turn must still carry a text part: some upstream models
   // reject a content array without one.
@@ -777,11 +906,11 @@ async function serializeContent(blocks, images) {
 // says what went wrong.
 async function serializeToolResult(toolCallId, blocks, images) {
   const text = flattenText(blocks.map((block) => (block.type === 'image' && block.offloaded === true
-    ? { type: 'text', text: OFFLOADED_IMAGE_TEXT }
+    ? { type: 'text', text: offloadedPlaceholder(block, images) }
     : block)))
   const attached = []
   for (const block of blocks) {
-    if (block.type === 'image' && block.offloaded !== true) attached.push(await imageUrlPart(block, images))
+    if (block.type === 'image' && block.offloaded !== true) attached.push(...await imageParts(block, images))
   }
   // Never empty: a blank tool message reads like a lost result to the model.
   const content = text.length > 0 ? text : attached.length > 0 ? '(see attached image)' : '(no output)'
@@ -878,13 +1007,16 @@ function serializeAssistant(message, target) {
         ? { extra_content: { google: { thought_signature: signatures[block.id] } } }
         : {}),
     }))
-  // Turn-level replay data. GPT's encrypted reasoning goes only with the
-  // switch on: the site accepts it from the upstream account that produced it.
+  // Turn-level replay data. GPT's encrypted reasoning goes back automatically
+  // unless disabled in config or previously rejected by an upstream account
+  // rotation (self-healing).
+  const sendOpenAiReplay = replay?.openai !== undefined
+    && target.openaiReasoningReplay
+    && !target.rejectedOpenAiReplays?.has(replay.openai)
+  if (sendOpenAiReplay) target.sentOpenAiReplays?.push(replay.openai)
   const extra = {
     ...(replay?.gemini === undefined ? {} : { google: { new_api_gemini_replay: replay.gemini } }),
-    ...(replay?.openai !== undefined && target.openaiReasoningReplay
-      ? { openai: { new_api_openai_replay: replay.openai } }
-      : {}),
+    ...(sendOpenAiReplay ? { openai: { new_api_openai_replay: replay.openai } } : {}),
   }
 
   return {
@@ -902,6 +1034,15 @@ function serializeAssistant(message, target) {
 }
 
 async function serializeMessages(messages, images, target) {
+  for (const message of messages) {
+    if (message.role === 'system' && contentHasImage(message.content)) {
+      throw new LlmError('pixel-api: a system message cannot carry an image', 'UNSUPPORTED_CONTENT')
+    }
+    if (message.role === 'developer' && contentHasImage(message.content)) {
+      throw new LlmError('pixel-api: a developer message cannot carry an image', 'UNSUPPORTED_CONTENT')
+    }
+  }
+  await enforceImageBudget(messages, images)
   const wire = []
   // Images of the current run of tool results. They go out together after
   // the run: a user message between two tool messages would cut the answers
@@ -1023,13 +1164,25 @@ function markClaudeCache(messages, tools) {
   }
 }
 
-// `openaiReasoningReplay` is the settings switch for GPT's encrypted reasoning.
-async function serializeRequest(options, group, images, openaiReasoningReplay) {
+// Serialize one Harness chat request into the site's /pg/chat/completions body.
+// Also returns `sentOpenAiReplays` so request() can self-heal if an upstream
+// account rotation rejects encrypted reasoning.
+async function serializeRequest(options, group, images, opts) {
+  const openaiReasoningReplay = typeof opts === 'boolean' ? opts : opts?.openaiReasoningReplay === true
+  const rejectedOpenAiReplays = typeof opts === 'object' ? opts?.rejectedOpenAiReplays : undefined
+  const omitReasoningEffort = typeof opts === 'object' && opts?.omitReasoningEffort === true
+  const sentOpenAiReplays = []
   const messages = []
   if (options.system !== undefined && options.system.length > 0) {
     messages.push({ role: 'system', content: options.system })
   }
-  const target = { provider: options.provider, model: options.model, openaiReasoningReplay }
+  const target = {
+    provider: options.provider,
+    model: options.model,
+    openaiReasoningReplay,
+    rejectedOpenAiReplays,
+    sentOpenAiReplays,
+  }
   messages.push(...await serializeMessages(options.messages, images, target))
 
   const tools = options.tools?.map((tool) => ({
@@ -1040,26 +1193,29 @@ async function serializeRequest(options, group, images, openaiReasoningReplay) {
   if (/claude/i.test(options.model)) markClaudeCache(messages, tools)
 
   return {
-    model: options.model,
-    group,
-    messages,
-    stream: true,
-    stream_options: { include_usage: true },
-    ...(tools !== undefined && tools.length > 0 ? { tools } : {}),
-    ...(options.temperature !== undefined ? { temperature: options.temperature } : {}),
-    ...(options.maxTokens === undefined ? {} : { max_tokens: options.maxTokens }),
-    ...(options.stop !== undefined ? { stop: options.stop } : {}),
-    // Sent only when the user picked a level: the site converts this field to
-    // each upstream format (Claude output_config, Gemini thinkingConfig) and a
-    // model without thinking support answers its own error, surfaced verbatim.
-    ...(options.reasoningEffort === undefined ? {} : { reasoning_effort: options.reasoningEffort }),
-    // The session id as the upstream's prompt cache key for OpenAI/Codex/Grok
-    // families — the site passes it through to Responses/Codex upstreams.
-    // Clamped to 64 code points, matching pi-ai's clampOpenAIPromptCacheKey.
-    // It is an opaque id, never conversation text.
-    ...(PROMPT_CACHE_KEY_MODEL.test(options.model) && options.sessionId !== undefined
-      ? { prompt_cache_key: Array.from(String(options.sessionId)).slice(0, 64).join('') }
-      : {}),
+    body: {
+      model: options.model,
+      group,
+      messages,
+      stream: true,
+      stream_options: { include_usage: true },
+      ...(tools !== undefined && tools.length > 0 ? { tools } : {}),
+      ...(options.temperature !== undefined ? { temperature: options.temperature } : {}),
+      ...(options.maxTokens === undefined ? {} : { max_tokens: options.maxTokens }),
+      ...(options.stop !== undefined ? { stop: options.stop } : {}),
+      // Sent only when the user picked a level (and not stripped by fallback).
+      ...(!omitReasoningEffort && options.reasoningEffort !== undefined
+        ? { reasoning_effort: options.reasoningEffort }
+        : {}),
+      // The session id as the upstream's prompt cache key for OpenAI/Codex/Grok
+      // families — the site passes it through to Responses/Codex upstreams.
+      // Clamped to 64 code points, matching pi-ai's clampOpenAIPromptCacheKey.
+      // It is an opaque id, never conversation text.
+      ...(PROMPT_CACHE_KEY_MODEL.test(options.model) && options.sessionId !== undefined
+        ? { prompt_cache_key: Array.from(String(options.sessionId)).slice(0, 64).join('') }
+        : {}),
+    },
+    sentOpenAiReplays,
   }
 }
 
@@ -1122,7 +1278,7 @@ async function* parseSse(stream, onComment, facts) {
       yield data
       if (data === DONE) return
     }
-    throw new LlmError('pixel-api: SSE stream ended without [DONE]', 'STREAM_CLOSED', facts)
+    throw new LlmError('pixel-api: SSE stream ended without [DONE]', 'TRANSPORT', facts)
   } finally {
     try {
       reader.releaseLock()
@@ -1240,7 +1396,7 @@ async function* translate(payloads, facts) {
       type: 'tool-call',
       id: ToolCallId(block.callId ?? ''),
       name: block.name ?? '',
-      arguments: block.text,
+      arguments: block.text.trim() === '' ? '{}' : block.text,
     }
     : { type: block.kind, text: block.text })
   // Ahead of any terminal outcome, a failure included: end the open blocks and
@@ -1364,7 +1520,7 @@ async function* translate(payloads, facts) {
     if (chunk.usage) pendingUsage = mapUsage(chunk.usage)
   }
 
-  throw new LlmError('pixel-api: SSE payload stream ended without [DONE]', 'STREAM_CLOSED', facts)
+  throw new LlmError('pixel-api: SSE payload stream ended without [DONE]', 'TRANSPORT', facts)
 }
 
 // ---------------------------------------------------------------------------
@@ -1455,6 +1611,33 @@ function providerErrorCode(status, error) {
   return 'INVALID_REQUEST'
 }
 
+// Whether a 400/422 error explicitly rejects `reasoning_effort` so request()
+// can strip it and retry transparently on non-reasoning models.
+function isUnsupportedReasoningEffortError(status, error) {
+  if (status !== 400 && status !== 422) return false
+  const text = [error?.code, error?.param, error?.message]
+    .filter((part) => typeof part === 'string' && part.length > 0)
+    .join(' ')
+  if (!/\breasoning_effort\b|\breasoning\.effort\b/i.test(text)) return false
+  return /\b(?:unsupported|unknown|unrecognized|not\s+supported|does\s+not\s+support|invalid\s+(?:parameter|field|argument)|extra_forbidden|not\s+allowed)\b/i.test(text)
+}
+
+function priceConfirmationMessage(message) {
+  return message.includes('设置 → PIXEL API')
+    ? message
+    : `${message}（请前往 设置 → PIXEL API 一键确认后重试）`
+}
+
+// Safe HTTP header value for `x-deepseek-harness-session-id` (recognized by
+// new-api-main relay/channel/api_request.go for upstream session affinity
+// across every model family, not only GPT/Grok prompt_cache_key).
+function sessionAffinityHeaders(sessionId) {
+  if (sessionId === undefined || sessionId === null) return {}
+  const clean = String(sessionId).replace(/[\r\n\u0000-\u001f\u007f]+/g, '').trim()
+  if (!clean) return {}
+  return { 'x-deepseek-harness-session-id': Array.from(clean).slice(0, 128).join('') }
+}
+
 // A Retry-After header as the delay the site asks for: delay-seconds, or an
 // HTTP date still ahead. Anything else asks for nothing, leaving the
 // Harness's own backoff in charge.
@@ -1519,6 +1702,10 @@ class PixelAdapter extends LlmAdapter {
       name: model,
       inputModalities: ['text', 'image'],
       reasoning: { efforts: REASONING_EFFORTS.map((effort) => ({ ...effort })) },
+      // new-api-main supports mid-conversation system/developer updates across
+      // Claude, Gemini, OpenAI Responses and DeepSeek without mutating the
+      // leading system prompt, preserving prompt-cache prefixes.
+      systemPromptUpdate: 'in-history',
       // compaction-basic prices switches and step pressure against this
       // capacity. No defaultMaxTokens: the runtime would materialize it as
       // max_tokens on every request, and the site leaves the cap upstream.
@@ -1595,74 +1782,126 @@ class PixelAdapter extends LlmAdapter {
   }
 
   async *request(options, group, signal, onComment, openaiReasoningReplay) {
-    const payload = JSON.stringify(await serializeRequest(options, group, this.deps.images(), openaiReasoningReplay))
-    let response
-    // A stale access token answers 401 once: invalidate it, re-resolve the
-    // session (refresh or re-login), and retry the identical payload.
-    for (let attempt = 0; attempt < 2; attempt++) {
-      const token = await this.deps.ensureAccess()
-      try {
-        response = await siteFetch(`${SITE}/pg/chat/completions`, {
-          method: 'POST',
-          headers: {
-            authorization: `Bearer ${token}`,
-            'content-type': 'application/json',
-            accept: 'text/event-stream',
-            ...attributionHeaders(),
-          },
-          body: payload,
-          signal,
-        })
-      } catch (error) {
-        if (signal.aborted) throw error
-        throw new LlmError(`pixel-api: request to ${SITE} failed`, 'TRANSPORT', { cause: error })
-      }
-      if (response.status === 401 && attempt === 0) {
-        await this.deps.invalidateAccess(token)
-        continue
-      }
-      break
-    }
+    const imageReader = this.deps.images()
+    const sessionHeaders = sessionAffinityHeaders(options.sessionId)
+    let allowReplay = openaiReasoningReplay
+    let omitReasoningEffort = false
 
-    // Every failure of this response names the site's request id, the key to
-    // the matching entry in the site's logs.
-    const requestId = response.headers.get('x-oneapi-request-id')
-    const facts = requestId ? { requestId } : {}
-    if (!response.ok) {
-      let message = `pixel-api: site error (HTTP ${response.status})`
-      let providerError
-      try {
-        const parsed = await response.json()
-        providerError = parsed?.error ?? parsed
-        if (providerError?.message) message = providerError.message
-        else if (parsed?.message) message = parsed.message
-      } catch {
-        // Only swallow error-body parsing: the HTTP status still identifies the failure.
-      }
-      const code = providerErrorCode(response.status, providerError)
-      if (code === PRICE_CONFIRMATION_REQUIRED_CODE) this.deps.onPriceConfirmationRequired?.()
-      const delay = retryAfterMs(response.headers.get('retry-after'))
-      throw new LlmError(message, code, {
-        status: response.status,
-        ...(delay === undefined ? {} : { providerRetryAfterMs: delay }),
-        ...facts,
+    for (let pass = 0; pass < 3; pass++) {
+      const { body, sentOpenAiReplays } = await serializeRequest(options, group, imageReader, {
+        openaiReasoningReplay: allowReplay,
+        rejectedOpenAiReplays: this.deps.rejectedOpenAiReplays?.(),
+        omitReasoningEffort,
       })
-    }
-    if (!response.body) {
-      throw new LlmError('pixel-api: site returned no response body', 'EMPTY_RESPONSE', facts)
-    }
-    try {
-      yield* translate(parseSse(response.body, onComment, facts), facts)
-    } catch (error) {
-      // A body read that dies mid-stream is a transport failure of this
-      // response, so it keeps the request id. Aborts pass through untouched:
-      // stream() tells a timeout from a cancel by the signals.
-      if (error instanceof LlmError) {
-        if (error.code === PRICE_CONFIRMATION_REQUIRED_CODE) this.deps.onPriceConfirmationRequired?.()
-        throw error
+      const payload = JSON.stringify(body)
+      let response
+      // A stale access token answers 401 once: invalidate it, re-resolve the
+      // session (refresh or re-login), and retry the identical payload.
+      for (let attempt = 0; attempt < 2; attempt++) {
+        const token = await this.deps.ensureAccess()
+        try {
+          response = await siteFetch(`${SITE}/pg/chat/completions`, {
+            method: 'POST',
+            headers: {
+              authorization: `Bearer ${token}`,
+              'content-type': 'application/json',
+              accept: 'text/event-stream',
+              ...sessionHeaders,
+              ...attributionHeaders(),
+            },
+            body: payload,
+            signal,
+          })
+        } catch (error) {
+          if (signal.aborted) throw error
+          throw new LlmError(`pixel-api: request to ${SITE} failed`, 'TRANSPORT', { cause: error })
+        }
+        if (response.status === 401 && attempt === 0) {
+          await this.deps.invalidateAccess(token)
+          continue
+        }
+        break
       }
-      if (signal.aborted) throw error
-      throw new LlmError(`pixel-api: stream to ${SITE} failed`, 'TRANSPORT', { cause: error, ...facts })
+
+      // Every failure of this response names the site's request id, the key to
+      // the matching entry in the site's logs.
+      const requestId = response.headers.get('x-oneapi-request-id')
+      const facts = requestId ? { requestId } : {}
+      if (!response.ok) {
+        let message = `pixel-api: site error (HTTP ${response.status})`
+        let providerError
+        try {
+          const parsed = await response.json()
+          providerError = parsed?.error ?? parsed
+          if (providerError?.message) message = providerError.message
+          else if (parsed?.message) message = parsed.message
+        } catch {
+          // Only swallow error-body parsing: the HTTP status still identifies the failure.
+        }
+        const code = providerErrorCode(response.status, providerError)
+        // Self-heal 1: upstream account rotation rejected an old encrypted
+        // reasoning envelope — strip it, remember those tokens, and retry once.
+        if (code === INVALID_ENCRYPTED_CONTENT_CODE && allowReplay && sentOpenAiReplays.length > 0) {
+          trace('invalid_encrypted_content — stripping openai replay and retrying once', {
+            model: options.model, count: sentOpenAiReplays.length,
+          })
+          this.deps.markRejectedOpenAiReplays?.(sentOpenAiReplays)
+          allowReplay = false
+          continue
+        }
+        // Self-heal 2: non-reasoning upstream rejected `reasoning_effort` —
+        // drop the field and retry once transparently.
+        if (!omitReasoningEffort && options.reasoningEffort !== undefined
+          && isUnsupportedReasoningEffortError(response.status, providerError)) {
+          trace('reasoning_effort unsupported — retrying without it', {
+            model: options.model, effort: options.reasoningEffort,
+          })
+          omitReasoningEffort = true
+          continue
+        }
+        if (code === PRICE_CONFIRMATION_REQUIRED_CODE) {
+          this.deps.onPriceConfirmationRequired?.()
+          message = priceConfirmationMessage(message)
+        }
+        const delay = retryAfterMs(response.headers.get('retry-after'))
+        throw new LlmError(message, code, {
+          status: response.status,
+          ...(delay === undefined ? {} : { providerRetryAfterMs: delay }),
+          ...facts,
+        })
+      }
+      if (!response.body) {
+        throw new LlmError('pixel-api: site returned no response body', 'EMPTY_RESPONSE', facts)
+      }
+      let yieldedAny = false
+      try {
+        for await (const chunk of translate(parseSse(response.body, onComment, facts), facts)) {
+          yieldedAny = true
+          yield chunk
+        }
+        return
+      } catch (error) {
+        if (error instanceof LlmError) {
+          if (error.code === INVALID_ENCRYPTED_CONTENT_CODE && !yieldedAny && allowReplay && sentOpenAiReplays.length > 0) {
+            trace('stream invalid_encrypted_content — stripping openai replay and retrying once', {
+              model: options.model, count: sentOpenAiReplays.length,
+            })
+            this.deps.markRejectedOpenAiReplays?.(sentOpenAiReplays)
+            allowReplay = false
+            continue
+          }
+          if (error.code === PRICE_CONFIRMATION_REQUIRED_CODE) {
+            this.deps.onPriceConfirmationRequired?.()
+            throw new LlmError(priceConfirmationMessage(error.message), error.code, {
+              ...error.failure,
+              cause: error,
+            })
+          }
+          throw error
+        }
+        if (signal.aborted) throw error
+        throw new LlmError(`pixel-api: stream to ${SITE} failed`, 'TRANSPORT', { cause: error, ...facts })
+      }
     }
   }
 }
@@ -1723,6 +1962,9 @@ export function apply(ctx, config) {
     pendingSlider: null,
     // Single-use verified LocalCaptcha tokens ready for the next matching scene call.
     readyCaptchaTokens: new Map(),
+    // GPT encrypted-reasoning replay tokens rejected by an upstream account
+    // rotation; skipped automatically on later turns so sessions self-heal.
+    rejectedOpenAiReplays: new Set(),
   }
   const accessFresh = () =>
     state.accessToken !== '' && state.accessExpiresAt - ACCESS_REFRESH_MARGIN_MS > Date.now()
@@ -1764,7 +2006,7 @@ export function apply(ctx, config) {
     const cfg = config ?? ctx.config ?? {}
     return contextWindowFor(model, Number(cell(cfg.contextWindow)), cell(cfg.contextWindows))
   }
-  const openaiReasoningReplayOf = () => cell((config ?? ctx.config ?? {}).openaiReasoningReplay) === true
+  const openaiReasoningReplayOf = () => cell((config ?? ctx.config ?? {}).openaiReasoningReplay) !== false
 
   // Canonical auth shape: fixed key order so the dedupe compare below is a
   // plain string compare, and nothing unbounded (no group-name list) is
@@ -2809,6 +3051,7 @@ export function apply(ctx, config) {
     state.pendingChallenges.clear()
     state.pendingSlider = null
     state.readyCaptchaTokens.clear()
+    state.rejectedOpenAiReplays.clear()
     state.profile = { ...EMPTY_PROFILE }
     state.profileTriedAt = 0
     applyRoutes(new Map())
@@ -3349,6 +3592,30 @@ export function apply(ctx, config) {
         }
         return pending
       },
+      access(ref) {
+        if (typeof resolveImageAttachmentAccess !== 'function') return undefined
+        const store = ctx.get('attachments')
+        const fs = ctx.get('fs')
+        if (!store || typeof store.imageHostPath !== 'function' || !fs || typeof fs.processPathFromHostPath !== 'function') {
+          return undefined
+        }
+        try {
+          return resolveImageAttachmentAccess(store, (hostPath) => fs.processPathFromHostPath(hostPath), ref)
+        } catch {
+          return undefined
+        }
+      },
+    }
+  }
+
+  const markRejectedOpenAiReplays = (tokens) => {
+    for (const token of tokens ?? []) {
+      if (typeof token !== 'string' || token.length === 0) continue
+      state.rejectedOpenAiReplays.add(token)
+      if (state.rejectedOpenAiReplays.size > 2000) {
+        const oldest = state.rejectedOpenAiReplays.values().next().value
+        state.rejectedOpenAiReplays.delete(oldest)
+      }
     }
   }
 
@@ -3357,6 +3624,8 @@ export function apply(ctx, config) {
     catalog: () => state.catalog,
     contextWindow: contextWindowOf,
     openaiReasoningReplay: openaiReasoningReplayOf,
+    rejectedOpenAiReplays: () => state.rejectedOpenAiReplays,
+    markRejectedOpenAiReplays,
     groupModels,
     fallbackModels,
     images,

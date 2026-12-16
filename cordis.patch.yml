@@ -22,17 +22,18 @@
 # Knobs under `config`:
 # - debug: true   write ~/.dsh/pixel-api/debug.log (no secrets, 512 KiB cap)
 # - username      the account name; normally written by the settings page
-# - contextWindow   tokens declared as each PIXEL model's context window
-#                   (default 272000); Harness compaction and its model-switch
-#                   check use it, so keep it above 65536
-# - contextWindows  per-model windows, e.g. { 'gemini-*': 1048576 }: an exact
-#                   model id or a `prefix*`, case-insensitive; both are also
-#                   editable on the settings page
-# - openaiReasoningReplay  false by default: send GPT's encrypted reasoning
-#                   (the site's new_api_openai_replay token) back with each
-#                   later step; also a toggle on the settings page. Leave off
-#                   when a group spreads requests over several upstream accounts
-#                   without channel affinity. Gemini signature replay is always on.
+# - contextWindow   optional override for the fallback context window (default
+#                   272000). Built-in model-family heuristics already set known
+#                   models automatically (e.g. Gemini 1M, Claude 4.6/5 1M,
+#                   Claude 4.5 200K, GPT-5 400K, GPT-4o / DeepSeek V3 128K).
+# - contextWindows  optional per-model overrides, e.g. { 'gemini-*': 1048576 }
+#                   (exact id or `prefix*`, case-insensitive).
+# - openaiReasoningReplay  true by default with automatic self-healing: sends
+#                   GPT's encrypted reasoning (new_api_openai_replay) back on
+#                   later turns, and if an upstream account rotation rejects it
+#                   with invalid_encrypted_content, transparently strips it and
+#                   retries once. Set `false` here to disable passback outright.
+#                   Gemini signature replay is always on.
 # - updateCheckAt / updateApplyAt   bumped by the settings page's 插件更新 card;
 #                   the host reads release tags with git (only then) and runs
 #                   the plugin manager's update, recording the outcome in

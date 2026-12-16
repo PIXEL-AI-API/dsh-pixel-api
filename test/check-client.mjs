@@ -321,8 +321,8 @@ const props = page.options.inject()
 const t = props.t
 const zh = dicts[NS].zh
 const en = dicts[NS].en
-const missing = Object.keys(zh).filter((k) => /^(ctx|err\.ctx|upd|replay)\./.test(k)).filter((k) => !(k in en))
-check('every ctx/upd/replay string has an English entry', missing.length === 0, missing)
+const missing = Object.keys(zh).filter((k) => /^(upd|price|captcha)\./.test(k)).filter((k) => !(k in en))
+check('every upd/price/captcha string has an English entry', missing.length === 0, missing)
 const onlyZh = Object.keys(zh).filter((k) => !(k in en))
 const onlyEn = Object.keys(en).filter((k) => !(k in zh))
 check('zh and en carry the same keys', onlyZh.length === 0 && onlyEn.length === 0, { onlyZh, onlyEn })
@@ -383,82 +383,17 @@ const host = async ({ auth, creds: changed } = {}) => {
   await settle()
 }
 
-// --- connected: the context window row ---------------------------------------
+// --- connected: zero-config account view --------------------------------------
 await settle()
 check('no render errors', renderer.errors.length === 0, renderer.errors)
-check('card title rendered', renderer.text.includes(t('ctx.title')))
-check('summary shows the default window', /272[,.\s]?000/.test(renderer.text) && renderer.text.includes('0 条单独设置'), renderer.text.slice(0, 400))
-check('the editor starts folded', input() === undefined && textarea() === undefined && button(t('ctx.edit'))?.props['aria-expanded'] === false)
-await click(t('ctx.edit'))
-check('编辑 unfolds the editor and becomes 收起',
-  input() !== undefined && textarea() !== undefined && button(t('ctx.collapse'))?.props['aria-expanded'] === true)
-check('default input shows 272000', input()?.props.value === '272000', input()?.props.value)
-check('save disabled until edited', button(t('ctx.save'))?.props.disabled === true)
-check('restore disabled while already default', button(t('ctx.reset'))?.props.disabled === true)
-
-await type(input(), '60000')
-await click(t('ctx.save'))
-check('window <= 65536 rejected without a write', mutations.length === 0 && renderer.text.includes(t('err.ctx.default')), mutations)
-check('the error sits on its field, which turns red, and the editor shakes',
-  input()?.props['aria-invalid'] === true && typeof input()?.props['aria-describedby'] === 'string'
-  && hasClass(find((el) => hasClass(el, 'pxa-edit')), 'pxa-shake'))
-
-await type(input(), '1m')
-await type(textarea(), 'gemini-* = 1,048,576\n# comment\n\nclaude-opus-5-5 = 200k\nGEMINI-* = 2m')
-await click(t('ctx.save'))
-const saved = mutations.at(-1)
-check('save writes both fields in one mutation', saved?.ns === NS && saved.ops.length === 2, saved)
-check('1m parsed to 1000000', saved?.ops.find((o) => o.path[0] === 'contextWindow')?.value === 1000000, saved)
-check('rules parsed, case-duplicate keeps the last line',
-  JSON.stringify(saved?.ops.find((o) => o.path[0] === 'contextWindows')?.value) === JSON.stringify({ 'claude-opus-5-5': 200000, 'GEMINI-*': 2000000 }),
-  saved?.ops.find((o) => o.path[0] === 'contextWindows')?.value)
-check('saved notice shown', renderer.text.includes(t('ctx.saved')))
-check('summary follows the stored value', /1[,.\s]?000[,.\s]?000/.test(renderer.text) && renderer.text.includes('2 条单独设置'), renderer.text.slice(0, 400))
-
-const before = mutations.length
-await type(textarea(), 'gemini-* 100')
-await click(t('ctx.save'))
-check('malformed rule rejected with its line number', mutations.length === before && renderer.text.includes('第 1 行'), renderer.text.slice(0, 400))
-check('a rule error marks the rules field', textarea()?.props['aria-invalid'] === true && input()?.props['aria-invalid'] === false)
-await type(textarea(), '* = 500000')
-await click(t('ctx.save'))
-check('bare * rejected', mutations.length === before && renderer.text.includes(t('err.ctx.star').replace('{line}', '1')))
-await type(textarea(), 'claude-opus-5-5 = 60000')
-await click(t('ctx.save'))
-check('rule <= 65536 rejected', mutations.length === before)
-
-await click(t('ctx.reset'))
-const reset = mutations.at(-1)
-check('restore defaults writes 272000 and no rules',
-  mutations.length === before + 1
-  && reset.ops.find((o) => o.path[0] === 'contextWindow')?.value === 272000
-  && JSON.stringify(reset.ops.find((o) => o.path[0] === 'contextWindows')?.value) === '{}', reset)
-check('form follows the restored value', input()?.props.value === '272000' && textarea()?.props.value === '', [input()?.props.value, textarea()?.props.value])
-check('no render errors after interaction', renderer.errors.length === 0, renderer.errors)
-
-// --- the GPT encrypted-reasoning switch --------------------------------------
-log('Replay switch')
-// The knob is a span; only the button carries the pxa-switch class.
-const switchEl = () => find((el) => el.type === 'button' && hasClass(el, 'pxa-switch'))
-const riskShown = () => find((el) => hasClass(el, 'pxa-expand') && hasClass(el, 'open') && textOf(el.props.children).includes(t('replay.desc'))) !== undefined
-check('replay card rendered', renderer.text.includes(t('replay.title')))
-check('switch defaults off', switchEl()?.props['aria-checked'] === false && !hasClass(switchEl(), 'on'), switchEl()?.props)
-check('off: the risk text is not shown', !riskShown() && !renderer.text.includes(t('replay.desc')))
-const beforeReplay = mutations.length
-await switchEl().props.onClick()
-await renderer.settle(page.component, props)
-const replayOp = mutations.at(-1)
-check('clicking writes openaiReasoningReplay = true in one mutation',
-  mutations.length === beforeReplay + 1 && replayOp?.ns === NS && replayOp.ops.length === 1
-  && replayOp.ops[0].path[0] === 'openaiReasoningReplay' && replayOp.ops[0].value === true, replayOp)
-check('a stored true shows the switch on', switchEl()?.props['aria-checked'] === true && hasClass(switchEl(), 'on'), switchEl()?.props)
-check('on: the full risk text unfolds under the row', riskShown())
-await switchEl().props.onClick()
-await renderer.settle(page.component, props)
-check('clicking again writes false and the switch reads off',
-  mutations.at(-1)?.ops[0].value === false && switchEl()?.props['aria-checked'] === false, [mutations.at(-1), switchEl()?.props])
-check('off again: the risk text folds away', !riskShown())
-check('no render errors in the replay card', renderer.errors.length === 0, renderer.errors)
+check('connected view shows identity, balance, plugin version, and sign-out',
+  renderer.text.includes(t('status.ok')) && renderer.text.includes(t('ok.balance'))
+  && renderer.text.includes(t('upd.title')) && button(t('action.logout')) !== undefined)
+check('zero-config settings page omits manual context-window and GPT replay controls',
+  !renderer.text.includes('上下文窗口') && !renderer.text.includes('GPT 加密推理回传')
+  && find((el) => hasClass(el, 'pxa-switch')) === undefined
+  && find((el) => hasClass(el, 'pxa-edit')) === undefined
+  && textarea() === undefined)
 
 // --- the plugin version row ----------------------------------------------------
 log('Update card')
@@ -621,8 +556,8 @@ await host({ auth: { state: 'error', message: RETRY_TEXT, user: 'alice' } })
 check('error with a live session: no login form', field('password') === undefined && button(t('action.login')) === undefined)
 check('error with a live session: 连接中断, the host reason and 立即重试',
   renderer.text.includes(t('status.interrupted')) && renderer.text.includes(RETRY_TEXT) && button(t('action.retryNow')) !== undefined)
-check('error with a live session: no balance; settings and sign-out stay',
-  !renderer.text.includes(t('ok.balance')) && renderer.text.includes(t('ctx.title')) && button(t('action.logout')) !== undefined)
+check('error with a live session: no balance; version row and sign-out stay',
+  !renderer.text.includes(t('ok.balance')) && rowOf(t('upd.title')) !== undefined && button(t('action.logout')) !== undefined)
 const beforeRetry = mutations.length
 await click(t('action.retryNow'))
 check('立即重试 bumps refreshAt and spins', mutations.length === beforeRetry + 1 && lastOp()?.path?.[0] === 'refreshAt'
@@ -741,13 +676,6 @@ check('a sign-in from the page pulses the status dot', pulsing())
 await sleep(pulseMs + 100)
 await settle()
 check('the pulse ends after its delay and length, with no animationend', Number.isFinite(pulseMs) && !pulsing(), pulseMs)
-await click(t('ctx.edit'))
-await type(input(), '1')
-await click(t('ctx.save'))
-check('a refused context window shakes the editor', hasClass(editor(), 'pxa-shake'))
-await sleep(shakeMs + 100)
-await settle()
-check('the editor stops shaking by itself too', !hasClass(editor(), 'pxa-shake'))
 check('no render errors without animationend', renderer.errors.length === 0, renderer.errors)
 
 // --- the two-column model picker ---------------------------------------------------------------

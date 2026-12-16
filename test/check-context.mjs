@@ -62,7 +62,7 @@ log('Config')
 const defaults = plugin.Config({})
 check('default contextWindow is 272000', read(defaults.contextWindow) === 272000, read(defaults.contextWindow))
 check('default contextWindows is empty', JSON.stringify(read(defaults.contextWindows)) === '{}', read(defaults.contextWindows))
-check('default openaiReasoningReplay is false', read(defaults.openaiReasoningReplay) === false, read(defaults.openaiReasoningReplay))
+check('default openaiReasoningReplay is true (auto self-healing)', read(defaults.openaiReasoningReplay) === true, read(defaults.openaiReasoningReplay))
 const rejects = (input) => { try { plugin.Config(input); return false } catch { return true } }
 check('rejects a non-numeric contextWindow', rejects({ contextWindow: '272k' }))
 check('rejects a fractional contextWindow', rejects({ contextWindow: 1.5 }))
@@ -79,6 +79,7 @@ check('default cancelChallengeAt is 0, a live cell', read(defaults.cancelChallen
 // Mocked site. Every request must refuse redirects (index.js siteFetch).
 const SITE = 'https://api.ai-pixel.online'
 const chatBodies = []
+const chatHeaders = []
 let chat = () => { throw new Error('no chat responder') }
 const json = (body, status = 200, headers = {}) =>
   new Response(JSON.stringify(body), { status, headers: { 'content-type': 'application/json', ...headers } })
@@ -257,6 +258,7 @@ globalThis.fetch = async (url, init = {}) => {
     case '/pg/chat/completions': {
       const body = JSON.parse(init.body)
       chatBodies.push(body)
+      chatHeaders.push(new Headers(init.headers ?? {}))
       return chat(body, init)
     }
     default:
@@ -275,6 +277,8 @@ const warnings = []
 // image fails its request when it does.
 const noImages = async () => { throw new Error('no images in this check') }
 let readImageRequest = noImages
+let imageHostPathFn = null
+let fsProcessPathFn = null
 // Each refused credential write names another temp file, as the local store's
 // writeFileAtomic does (dsh-atomic-write: `<file>.<random>.tmp`).
 let refusedWrites = 0
@@ -318,7 +322,13 @@ const fakeCtxFor = ({ runtime, credentials, warnings, registered, edit = async (
     }
     if (name === 'configEditor') return { edit }
     if (name === 'attachments') {
-      return attachments ? { readImageRequest: (ref, target) => readImageRequest(ref, target) } : undefined
+      return attachments ? {
+        readImageRequest: (ref, target) => readImageRequest(ref, target),
+        ...(imageHostPathFn ? { imageHostPath: (ref) => imageHostPathFn(ref) } : {}),
+      } : undefined
+    }
+    if (name === 'fs' && fsProcessPathFn) {
+      return { processPathFromHostPath: (hostPath) => fsProcessPathFn(hostPath) }
     }
     return undefined
   },
@@ -370,17 +380,28 @@ await expectWindow('bare * ignored, default applies', 'pixel/default', 'gpt-6.2-
 await expectWindow('unusable override skipped', 'pixel/default', 'bad', 272000)
 const info = await llm.resolveModelInfo('pixel/room-1024', 'gemini-4-hydrogen')
 check('no defaultMaxTokens declared (no max_tokens materialized)', info.defaultMaxTokens === undefined, info.defaultMaxTokens)
-check('image input and reasoning ladder still declared',
-  JSON.stringify(info.inputModalities) === '["text","image"]' && info.reasoning?.efforts?.length === 6, info)
+check('image input, reasoning ladder, and in-history systemPromptUpdate declared',
+  JSON.stringify(info.inputModalities) === '["text","image"]'
+  && info.reasoning?.efforts?.length === 6
+  && info.systemPromptUpdate === 'in-history', info)
 
-// Live volatile edits, as the settings page commits them. (Optional calls keep
-// a baseline run against an older index.js reporting instead of crashing.)
+// Live volatile edits (YAML compatibility) plus built-in family auto-inference.
 config.contextWindow?.[WRITE]?.(300000)
 config.contextWindows?.[WRITE]?.({})
 await expectWindow('live default edit', 'pixel/default', 'gpt-6.2-sol', 300000)
 await expectWindow('live override removal', 'pixel/room-1024', 'gemini-4-hydrogen', 300000)
 config.contextWindow?.[WRITE]?.(0)
-await expectWindow('invalid default falls back', 'pixel/room-1024', 'gemini-4-hydrogen', 272000)
+await expectWindow('invalid default falls back to built-in default for unknown model', 'pixel/default', 'unknown-custom-model', 272000)
+await expectWindow('auto family inference: gemini-2.5-pro -> 1048576', 'pixel/room-1024', 'gemini-2.5-pro', 1048576)
+await expectWindow('auto family inference: claude-opus-4-6 -> 1000000', 'pixel/default', 'anthropic/claude-opus-4-6', 1000000)
+await expectWindow('auto family inference: claude-opus-4-5 -> 200000', 'pixel/default', 'claude-opus-4-5', 200000)
+await expectWindow('auto family inference: gpt-5 -> 400000', 'pixel/default', 'gpt-5', 400000)
+await expectWindow('auto family inference: gpt-5.4 -> 272000', 'pixel/default', 'gpt-5.4', 272000)
+await expectWindow('auto family inference: gpt-4o -> 128000', 'pixel/default', 'gpt-4o', 128000)
+await expectWindow('auto family inference: o3 -> 200000', 'pixel/default', 'o3', 200000)
+await expectWindow('auto family inference: deepseek-chat -> 128000', 'pixel/default', 'deepseek-chat', 128000)
+await expectWindow('auto family inference: deepseek-v4-pro -> 1000000', 'pixel/default', 'deepseek-v4-pro', 1000000)
+await expectWindow('auto family inference: grok-4 -> 256000', 'pixel/default', 'grok-4', 256000)
 // A positive window under the settings page's minimum (65537), as a direct
 // config edit leaves it, is declared at that minimum — per model too, where it
 // still wins over the default; one at the minimum is kept.
@@ -486,9 +507,11 @@ const httpCases = [
   ['403 insufficient_user_quota -> QUOTA', 403,
     siteError('insufficient_user_quota', 'new_api_error', '用户额度不足, 剩余额度: ¥0.01'), { code: 'QUOTA', status: 403 }],
   ['403 group_ratio_changed -> PRICE_CONFIRMATION_REQUIRED', 403,
-    siteError('group_ratio_changed', 'new_api_error', '分组倍率已上调，请到主站确认后继续使用'), { code: 'PRICE_CONFIRMATION_REQUIRED' }],
+    siteError('group_ratio_changed', 'new_api_error', '分组倍率已上调，请到主站确认后继续使用'),
+    { code: 'PRICE_CONFIRMATION_REQUIRED', message: '分组倍率已上调，请到主站确认后继续使用（请前往 设置 → PIXEL API 一键确认后重试）' }],
   ['403 model_price_changed -> PRICE_CONFIRMATION_REQUIRED', 403,
-    siteError('model_price_changed', 'new_api_error', '模型价格已上调，请到主站确认后继续使用'), { code: 'PRICE_CONFIRMATION_REQUIRED' }],
+    siteError('model_price_changed', 'new_api_error', '模型价格已上调，请到主站确认后继续使用'),
+    { code: 'PRICE_CONFIRMATION_REQUIRED', message: '模型价格已上调，请到主站确认后继续使用（请前往 设置 → PIXEL API 一键确认后重试）' }],
   ['403 access_denied -> ACCESS_DENIED, not AUTH', 403,
     siteError('access_denied', 'new_api_error', '该分组暂未开放'), { code: 'ACCESS_DENIED', status: 403 }],
   ['400 invalid_encrypted_content -> INVALID_ENCRYPTED_CONTENT', 400,
@@ -578,7 +601,7 @@ check('a falsy error field is not an error frame', finishOf(chunks)?.kind === 's
 // Every failure of one response names the site's request id.
 const requestIdCases = [
   ['stream error frame', () => sse([serverFrame], withRequestId), 'SERVER'],
-  ['truncated stream without an error frame', () => sse([choice({ content: 'cut off' })], withRequestId), 'STREAM_CLOSED'],
+  ['truncated stream without an error frame -> TRANSPORT (auto-retryable)', () => sse([choice({ content: 'cut off' })], withRequestId), 'TRANSPORT'],
   ['malformed payload', () => sse(['{"choices": [', '[DONE]'], withRequestId), 'MALFORMED_RESPONSE'],
   ['completed with no content', () => sse([choice({}, 'stop'), '[DONE]'], withRequestId), 'EMPTY_RESPONSE'],
   ['unknown finish_reason', () => sse([choice({ content: 'x' }, 'eaten'), '[DONE]'], withRequestId), 'UNKNOWN_FINISH_REASON'],
@@ -908,17 +931,18 @@ check('a signature goes back without a Gemini token',
 
 const gptStored = storedTurn(GPT_ROUTE, gptContent, gptReplay)
 back = await sendTo(GPT_ROUTE, gptHistory(gptStored))
-check('GPT token, switch off (the default): not sent', plain(back.assistant)
-  && back.assistant.content === 'Checking.' && back.assistant.reasoning_content === 'Thinking.', back.assistant)
-config.openaiReasoningReplay?.[WRITE]?.(true)
-back = await sendTo(GPT_ROUTE, gptHistory(gptStored))
-check('switch turned on (a live edit, no reload): the GPT token goes back on the turn', isDeepStrictEqual(back.assistant, {
+check('GPT token, default on: goes back automatically on the turn', isDeepStrictEqual(back.assistant, {
   role: 'assistant',
   content: 'Checking.',
   reasoning_content: 'Thinking.',
   tool_calls: [readCall('call_o1', '{"p":"c"}')],
   extra_content: { openai: { new_api_openai_replay: 'openai-token' } },
 }), back.assistant)
+config.openaiReasoningReplay?.[WRITE]?.(false)
+back = await sendTo(GPT_ROUTE, gptHistory(gptStored))
+check('explicit config openaiReasoningReplay = false: GPT token not sent', plain(back.assistant)
+  && back.assistant.content === 'Checking.' && back.assistant.reasoning_content === 'Thinking.', back.assistant)
+config.openaiReasoningReplay?.[WRITE]?.(true)
 
 // With the switch still on, so only the route and content rules hold it back.
 const notReplayed = [
@@ -1002,7 +1026,7 @@ check('finish_reason length with a tool call: DSH drops the call, keeps the enve
   && isDeepStrictEqual(assembled.message.content, [textBlock('Reading.')]), assembled)
 back = await sendTo(GEMINI_ROUTE, [userSays('go'), fromLog(assembled.message), userSays('go on')])
 check('  ...the trimmed turn no longer matches its token: nothing goes back', plain(back.assistant), back.assistant)
-config.openaiReasoningReplay?.[WRITE]?.(false)
+config.openaiReasoningReplay?.[WRITE]?.(true)
 
 // ---------------------------------------------------------------------------
 // Claude prompt caching: on a claude route the plugin marks two cache_control
@@ -2144,6 +2168,167 @@ check('sms-login signs in via POST /api/user/login/sms, stores refresh cookie, a
 siteExtraHandler = null
 siteGroups = DEFAULT_GROUPS
 siteStatusData = { quota_per_unit: 500000, quota_display_type: 'USD' }
+
+// ---------------------------------------------------------------------------
+log('Zero-config self-healing & protocol compatibility')
+const collect = async (iter) => {
+  const out = []
+  for await (const item of iter) out.push(item)
+  return out
+}
+
+// 1. x-deepseek-harness-session-id header sent on ALL model families (Claude, Gemini, DeepSeek, GPT).
+for (const [label, route] of [
+  ['claude', { provider: 'pixel/room-1024', model: 'claude-opus-5-5' }],
+  ['gemini', { provider: 'pixel/room-1024', model: 'gemini-4-hydrogen' }],
+  ['deepseek', { provider: 'pixel/default', model: 'deepseek-chat' }],
+  ['gpt', { provider: 'pixel/default', model: 'gpt-6.2-sol' }],
+]) {
+  chat = () => sse([choice({ content: 'ok' }), choice({}, 'stop'), usage, '[DONE]'])
+  await collect(llm.stream({ ...route, messages: [userSays('hi')], sessionId: 'sess-aff-123\r\n' }))
+  check(`x-deepseek-harness-session-id header sent for ${label} (control chars stripped)`,
+    chatHeaders.at(-1)?.get('x-deepseek-harness-session-id') === 'sess-aff-123',
+    chatHeaders.at(-1)?.get('x-deepseek-harness-session-id'))
+}
+
+// 2. Self-healing GPT encrypted reasoning: HTTP 400 invalid_encrypted_content
+// strips the rejected token, retries transparently once, and skips it on later turns.
+{
+  const oldReplay = { response: { kind: 'pixel-api', version: 1, digest: gptReplay.response.digest, openai: 'openai-token-stale' } }
+  const freshReplay = { response: { kind: 'pixel-api', version: 1, digest: gptReplay.response.digest, openai: 'openai-token-fresh' } }
+  let attempts = 0
+  chat = () => {
+    attempts += 1
+    if (attempts === 1) {
+      return json(siteError('invalid_encrypted_content', 'invalid_request_error', 'encrypted reasoning decrypt failed'), 400, withRequestId)
+    }
+    return sse([choice({ content: 'recovered' }), choice({}, 'stop'), usage, '[DONE]'])
+  }
+  const before = chatBodies.length
+  const chunks = await collect(llm.stream({
+    ...GPT_ROUTE,
+    messages: gptHistory(storedTurn(GPT_ROUTE, gptContent, oldReplay)),
+  }))
+  const firstSent = chatBodies[before]?.messages?.find((m) => m.role === 'assistant')
+  const secondSent = chatBodies[before + 1]?.messages?.find((m) => m.role === 'assistant')
+  check('invalid_encrypted_content self-heals: strips replay token, retries once, succeeds',
+    attempts === 2 && finishOf(chunks)?.kind === 'stop'
+    && firstSent?.extra_content?.openai?.new_api_openai_replay === 'openai-token-stale'
+    && secondSent?.extra_content === undefined,
+    { attempts, finish: finishOf(chunks), first: firstSent?.extra_content, second: secondSent?.extra_content })
+
+  // Next turn with the SAME rejected token skips it immediately (1 HTTP call, no replay sent).
+  attempts = 0
+  chat = () => { attempts += 1; return sse([choice({ content: 'still ok' }), choice({}, 'stop'), usage, '[DONE]']) }
+  const beforeSecond = chatBodies.length
+  await collect(llm.stream({
+    ...GPT_ROUTE,
+    messages: gptHistory(storedTurn(GPT_ROUTE, gptContent, oldReplay)),
+  }))
+  const thirdSent = chatBodies[beforeSecond]?.messages?.find((m) => m.role === 'assistant')
+  check('rejected openai replay token is remembered and skipped on later turns',
+    attempts === 1 && thirdSent?.extra_content === undefined, { attempts, extra: thirdSent?.extra_content })
+
+  // A fresh token from the new account still goes back normally.
+  const beforeFresh = chatBodies.length
+  await collect(llm.stream({
+    ...GPT_ROUTE,
+    messages: gptHistory(storedTurn(GPT_ROUTE, gptContent, freshReplay)),
+  }))
+  const freshSent = chatBodies[beforeFresh]?.messages?.find((m) => m.role === 'assistant')
+  check('fresh openai replay token from new account is still sent',
+    freshSent?.extra_content?.openai?.new_api_openai_replay === 'openai-token-fresh', freshSent?.extra_content)
+}
+
+// 3. Unsupported reasoning_effort auto-fallback: strips reasoning_effort and retries once.
+{
+  let effortAttempts = 0
+  chat = () => {
+    effortAttempts += 1
+    if (effortAttempts === 1) {
+      return json(siteError('unsupported_parameter', 'invalid_request_error', "Unsupported parameter: 'reasoning_effort'"), 400, withRequestId)
+    }
+    return sse([choice({ content: 'effort stripped ok' }), choice({}, 'stop'), usage, '[DONE]'])
+  }
+  const before = chatBodies.length
+  const chunks = await collect(llm.stream({
+    provider: 'pixel/default',
+    model: 'gpt-4o',
+    reasoningEffort: 'high',
+    messages: [userSays('hi')],
+  }))
+  check('unsupported reasoning_effort auto-strips and retries once transparently',
+    effortAttempts === 2 && finishOf(chunks)?.kind === 'stop'
+    && chatBodies[before]?.reasoning_effort === 'high'
+    && !('reasoning_effort' in (chatBodies[before + 1] ?? {})),
+    { effortAttempts, finish: finishOf(chunks), b1: chatBodies[before]?.reasoning_effort, b2: chatBodies[before + 1]?.reasoning_effort })
+}
+
+// 4. Empty tool-call arguments normalized to "{}".
+{
+  chat = () => sse([
+    choice({ tool_calls: [{ index: 0, id: 'call_empty', type: 'function', function: { name: 'ping', arguments: '' } }] }),
+    choice({}, 'tool_calls'),
+    usage,
+    '[DONE]',
+  ])
+  const chunks = await collect(llm.stream({ ...ROUTE, messages: [userSays('ping')] }))
+  const closed = chunks.find((c) => c.type === 'block-end' && c.block?.type === 'tool-call')?.block
+  check('empty tool-call arguments normalized to "{}"', closed?.arguments === '{}', closed)
+}
+
+// 5. Automatic image offloading (IMAGE_OFFLOAD_REQUIRED) when total base64 exceeds 20 MiB.
+{
+  const bigBuf = Buffer.alloc(8 * 1024 * 1024, 0x41) // ~10.67 MiB base64 each -> 2 images > 20 MiB
+  readImageRequest = async () => ({ mediaType: 'image/png', data: bigBuf, bytes: bigBuf.length, width: 1024, height: 1024 })
+  const before = chatBodies.length
+  const chunks = await collect(llm.stream({
+    ...ROUTE,
+    messages: [
+      { role: 'user', content: [textBlock('shot 1'), imageBlock('big-1')] },
+      assistantSays('got 1'),
+      { role: 'user', content: [textBlock('shot 2'), imageBlock('big-2')] },
+    ],
+  }))
+  const fin = finishOf(chunks)
+  check('oversized inline request images trigger IMAGE_OFFLOAD_REQUIRED before sending',
+    chatBodies.length === before && fin?.kind === 'error'
+    && fin.failure?.code === 'IMAGE_OFFLOAD_REQUIRED' && fin.failure?.offloadImages === 1,
+    { sent: chatBodies.length - before, fin })
+  readImageRequest = noImages
+}
+
+// 6. Image local handle text emitted when attachments.imageHostPath + fs.processPathFromHostPath exist.
+{
+  readImageRequest = async (ref) => ({ mediaType: 'image/png', data: Buffer.from(ref.attachmentId), bytes: ref.attachmentId.length, width: 64, height: 32 })
+  imageHostPathFn = (ref) => `/host/attachments/${ref.attachmentId}.png`
+  fsProcessPathFn = (hostPath) => `/workspace${hostPath}`
+  chat = () => sse([choice({ content: 'ok' }), choice({}, 'stop'), usage, '[DONE]'])
+  const before = chatBodies.length
+  await collect(llm.stream({
+    ...ROUTE,
+    messages: [{ role: 'user', content: [imageBlock('shot-a'), imageBlock('shot-old', true)] }],
+  }))
+  const parts = chatBodies[before]?.messages?.[0]?.content
+  const joinedText = Array.isArray(parts) ? parts.filter((p) => p.type === 'text').map((p) => p.text).join('\n') : ''
+  check('retained and offloaded images carry readonly local handle paths when fs+attachments expose them',
+    joinedText.includes('/workspace/host/attachments/shot-a.png')
+    && joinedText.includes('/workspace/host/attachments/shot-old.png'),
+    joinedText)
+  imageHostPathFn = null
+  fsProcessPathFn = null
+  readImageRequest = noImages
+}
+
+// 7. PRICE_CONFIRMATION_REQUIRED includes actionable Settings guidance.
+{
+  chat = () => json(siteError('group_ratio_changed', 'new_api_error', '分组倍率已上调'), 403, withRequestId)
+  const chunks = await collect(llm.stream({ ...ROUTE, messages: [userSays('hi')] }))
+  const fin = finishOf(chunks)
+  check('PRICE_CONFIRMATION_REQUIRED guides user to 设置 → PIXEL API',
+    fin?.failure?.code === 'PRICE_CONFIRMATION_REQUIRED' && fin.failure.message.includes('设置 → PIXEL API'),
+    fin?.failure)
+}
 
 check('every site request refused redirects', redirectViolations === 0, redirectViolations)
 const unsignalled = apiCalls.filter((call) => !call.signalled)

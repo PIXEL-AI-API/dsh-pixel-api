@@ -2,10 +2,11 @@
 // two-column model picker. The page reads the host's auth status together
 // with the PIXEL credential references (password set = a sign-in in flight,
 // 2FA code set = a code being checked, refresh set = the session itself) and
-// shows either the login card (username + password, then a one-shot TOTP
-// step) or the account view: identity, balance, context window, GPT replay,
-// plugin version, sign-out. No secret is held here beyond the field being
-// typed into — the host half owns tokens, refresh, and chat traffic.
+// shows either the login card (username + password / SMS, plus a one-shot TOTP
+// step and interactive slider captcha when escalated) or the account view:
+// identity, balance, pending price-change confirmations, plugin version,
+// sign-out. No secret is held here beyond the field being typed into — the
+// host half owns tokens, refresh, and chat traffic.
 
 window.__ModuleLoader__.load({
   id: 'dsh-pixel-api',
@@ -49,8 +50,6 @@ window.__ModuleLoader__.load({
     // often while it waits, and given up after HOST_WAIT_MS.
     const HOST_POLL_MS = 2000
     const HOST_WAIT_MS = 30000
-    // 「已保存」: 240 ms in, 2 s shown, 240 ms out.
-    const SAVED_NOTICE_MS = 2240
     // The field-error shake, and the status dot's pulse after a sign-in.
     const SHAKE_MS = 320
     const PULSE_MS = 900
@@ -96,25 +95,6 @@ window.__ModuleLoader__.load({
       'action.logout': '退出登录',
       'logout.confirm': '确定退出？',
       'action.cancel': '取消',
-      'ctx.title': '上下文窗口',
-      'ctx.summary': '默认 {window} token · {rules} 条单独设置',
-      'ctx.edit': '编辑',
-      'ctx.collapse': '收起',
-      'ctx.desc': 'Harness 按这个窗口决定何时压缩历史、会话中途能否切换到 PIXEL 模型。主站不提供各模型的实际上限，与实际不符时在这里调整。',
-      'ctx.default': '默认窗口（token）',
-      'ctx.overrides': '按模型单独设置',
-      'ctx.overrides.placeholder': '每行一条：模型 ID = token 数，以 * 结尾按前缀匹配\ngemini-* = 1048576\nclaude-opus-5-5 = 1000000',
-      'ctx.hint': '精确的模型 ID 优先于前缀，较长的前缀优先于较短的，不区分大小写；数字可写 272k、1m。修改从下一次请求起生效。',
-      'ctx.save': '保存',
-      'ctx.saving': '保存中…',
-      'ctx.reset': '恢复默认',
-      'ctx.saved': '已保存',
-      'err.ctx.default': '默认窗口必须是大于 65536 的整数（Harness 压缩默认预留 65536 token）。',
-      'err.ctx.line': '第 {line} 行格式不对：应为「模型 ID = token 数」，token 数须为大于 65536 的整数。',
-      'err.ctx.star': '第 {line} 行：单独的 * 会覆盖所有模型，请直接修改默认窗口。',
-      'replay.title': 'GPT 加密推理回传',
-      'replay.summary': '多渠道分组可能失败，默认关闭',
-      'replay.desc': '开启后，GPT 模型在工具调用的每一步会带回上一步的加密推理，推理更连贯。主站只认产生它的上游账号：同一分组有多个渠道、而主站没有对 /pg/chat/completions 开渠道亲和时，请求换到别的账号会失败，这个会话后面的请求也会跟着失败，关掉本开关即可恢复。确认分组只有一个渠道或主站已配置亲和后再开。',
       'upd.title': '插件版本',
       'upd.idle': '平时不联网，点「检查更新」从 GitHub 读取最新版本',
       'upd.checking': '正在检查…',
@@ -255,25 +235,6 @@ window.__ModuleLoader__.load({
       'action.logout': 'Sign out',
       'logout.confirm': 'Sign out?',
       'action.cancel': 'Cancel',
-      'ctx.title': 'Context window',
-      'ctx.summary': 'Default {window} tokens · {rules} per-model rules',
-      'ctx.edit': 'Edit',
-      'ctx.collapse': 'Collapse',
-      'ctx.desc': 'The Harness uses this window to decide when to compact history and whether a session can switch to a PIXEL model mid-conversation. The site does not publish per-model limits; adjust it here when a model differs.',
-      'ctx.default': 'Default window (tokens)',
-      'ctx.overrides': 'Per-model windows',
-      'ctx.overrides.placeholder': 'One per line: model ID = tokens; end with * to match a prefix\ngemini-* = 1048576\nclaude-opus-5-5 = 1000000',
-      'ctx.hint': 'An exact model ID beats a prefix and a longer prefix beats a shorter one, ignoring case; numbers may be written as 272k or 1m. Changes apply from the next request.',
-      'ctx.save': 'Save',
-      'ctx.saving': 'Saving…',
-      'ctx.reset': 'Restore defaults',
-      'ctx.saved': 'Saved',
-      'err.ctx.default': 'The default window must be an integer above 65536 (Harness compaction reserves 65536 tokens by default).',
-      'err.ctx.line': 'Line {line} is malformed: use "model ID = tokens" with an integer above 65536.',
-      'err.ctx.star': 'Line {line}: a bare * would cover every model; change the default window instead.',
-      'replay.title': 'GPT encrypted-reasoning passback',
-      'replay.summary': 'May fail on multi-channel groups; off by default',
-      'replay.desc': "When on, GPT models carry the previous step's encrypted reasoning into each tool-calling step, for more coherent reasoning. The site accepts it only from the upstream account that produced it: if a group has several channels and the site has no channel affinity for /pg/chat/completions, a request that moves to another account fails and the rest of this session's requests fail with it — turn this switch off to recover. Turn it on only after confirming the group has a single channel, or that the site has affinity configured.",
       'upd.title': 'Plugin version',
       'upd.idle': 'Nothing is checked in the background; Check for updates reads the newest version from GitHub',
       'upd.checking': 'Checking…',
@@ -387,7 +348,6 @@ window.__ModuleLoader__.load({
       h('path', { d: 'M17.94 17.94A10.07 10.07 0 0 1 12 20c-7 0-11-8-11-8a18.45 18.45 0 0 1 5.06-5.94M9.9 4.24A9.12 9.12 0 0 1 12 4c7 0 11 8 11 8a18.5 18.5 0 0 1-2.16 3.19m-6.72-1.07a3 3 0 1 1-4.24-4.24' }),
       h('line', { x1: 1, y1: 1, x2: 23, y2: 23 }))
     const ShieldIcon = () => svgIcon(14, h('path', { d: 'M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z' }))
-    const CheckIcon = () => svgIcon(12, h('polyline', { points: '20 6 9 17 4 12' }))
     const ArrowUpRightIcon = () => svgIcon(12, h('path', { d: 'M7 17 17 7' }), h('path', { d: 'M8 7h9v9' }))
     const AlertIcon = (props) => svgIcon(props.size || 14,
       h('circle', { cx: 12, cy: 12, r: 9 }),
@@ -698,7 +658,6 @@ window.__ModuleLoader__.load({
         .pxa-btn:focus-visible,
         .pxa-text-btn:focus-visible,
         .pxa-site-link:focus-visible,
-        .pxa-switch:focus-visible,
         .pxa-eye:focus-visible {
           outline: var(--dsw-focus-ring-width) solid var(--dsw-focus-ring-color, var(--dsw-alias-state-business-primary));
           outline-offset: 2px;
@@ -763,90 +722,37 @@ window.__ModuleLoader__.load({
         }
         .pxa-expand.drop.open > .pxa-expand-inner > * { transform: none; }
 
-        .pxa-edit { display: flex; flex-direction: column; gap: 12px; padding: 4px 0 16px; }
         .pxa-field { display: flex; flex-direction: column; gap: 6px; min-width: 0; }
         .pxa-label { font-size: 12px; line-height: 18px; color: var(--dsw-alias-label-secondary); }
-        .pxa-input,
-        .pxa-textarea {
+        .pxa-input {
           box-sizing: border-box;
           width: 100%;
+          height: 36px;
+          padding: 0 12px;
           border: 0.5px solid var(--dsw-alias-border-l3);
           border-radius: var(--dsw-radius-md);
           background: var(--dsw-alias-bg-layer-3);
           color: var(--dsw-alias-label-primary);
           font: inherit;
+          font-size: 13px;
+          line-height: 20px;
           outline: none;
           transition: border-color 150ms var(--pxa-ease), box-shadow 150ms var(--pxa-ease), opacity 150ms var(--pxa-ease);
         }
-        .pxa-input { height: 36px; padding: 0 12px; font-size: 13px; line-height: 20px; }
-        .pxa-textarea {
-          min-height: 96px;
-          padding: 8px 12px;
-          resize: vertical;
-          font-family: var(--dsw-font-mono, var(--ds-font-family-code));
-          font-size: 12px;
-          line-height: 20px;
-        }
-        .pxa-input::placeholder,
-        .pxa-textarea::placeholder { color: var(--dsw-alias-label-dimmed); opacity: 1; }
-        .pxa-input:focus,
-        .pxa-textarea:focus {
+        .pxa-input::placeholder { color: var(--dsw-alias-label-dimmed); opacity: 1; }
+        .pxa-input:focus {
           border-color: var(--dsw-alias-state-business-primary);
           box-shadow: 0 0 0 var(--dsw-focus-ring-width) color-mix(in srgb, var(--dsw-focus-ring-color, var(--dsw-alias-state-business-primary)) 20%, transparent);
         }
-        .pxa-input[aria-invalid='true'],
-        .pxa-textarea[aria-invalid='true'] { border-color: var(--dsw-alias-state-error-primary); }
-        .pxa-input[aria-invalid='true']:focus,
-        .pxa-textarea[aria-invalid='true']:focus {
+        .pxa-input[aria-invalid='true'] { border-color: var(--dsw-alias-state-error-primary); }
+        .pxa-input[aria-invalid='true']:focus {
           box-shadow: 0 0 0 var(--dsw-focus-ring-width) color-mix(in srgb, var(--dsw-alias-state-error-primary) 20%, transparent);
         }
-        .pxa-input:disabled,
-        .pxa-textarea:disabled { cursor: not-allowed; opacity: 0.6; }
-        .pxa-input.narrow { width: 160px; font-variant-numeric: tabular-nums; }
+        .pxa-input:disabled { cursor: not-allowed; opacity: 0.6; }
         .pxa-field-err,
         .pxa-hint { margin: 0; font-size: 12px; line-height: 18px; }
         .pxa-field-err { color: var(--dsw-alias-state-error-primary); }
         .pxa-hint { color: var(--dsw-alias-label-tertiary); }
-        .pxa-edit-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
-        .pxa-saved {
-          display: inline-flex;
-          align-items: center;
-          gap: 4px;
-          margin-left: 4px;
-          font-size: 12px;
-          line-height: 18px;
-          color: var(--dsw-alias-state-success-primary);
-          animation: pxa-flash ${SAVED_NOTICE_MS}ms var(--pxa-ease) both;
-        }
-
-        .pxa-switch {
-          box-sizing: border-box;
-          flex: none;
-          width: 36px;
-          height: 20px;
-          padding: 2px;
-          border: 0;
-          border-radius: 999px;
-          corner-shape: round;
-          background: var(--dsw-alias-border-l3);
-          cursor: pointer;
-          transition: background-color var(--pxa-mid) var(--pxa-ease);
-        }
-        .pxa-switch.on { background: var(--dsw-alias-brand-primary); }
-        .pxa-switch[aria-busy='true'] { cursor: progress; }
-        .pxa-switch-knob {
-          display: block;
-          width: 16px;
-          height: 16px;
-          border-radius: 50%;
-          corner-shape: round;
-          background: var(--dsw-alias-switch-thumb);
-          transition: transform var(--pxa-mid) var(--pxa-ease), background-color var(--pxa-mid) var(--pxa-ease);
-        }
-        .pxa-switch.on .pxa-switch-knob {
-          transform: translateX(16px);
-          background: var(--dsw-alias-label-primary-foreground);
-        }
 
         .pxa-notice { display: flex; align-items: center; gap: 10px; }
         .pxa-notice-icon { flex: none; display: inline-flex; color: var(--dsw-alias-state-warn-primary); }
@@ -1096,11 +1002,6 @@ window.__ModuleLoader__.load({
           from { box-shadow: 0 0 0 0 color-mix(in srgb, var(--dsw-alias-state-success-primary) 60%, transparent); }
           to { box-shadow: 0 0 0 6px transparent; }
         }
-        @keyframes pxa-flash {
-          0% { opacity: 0; }
-          11%, 89% { opacity: 1; }
-          100% { opacity: 0; }
-        }
 
         @media (prefers-reduced-motion: reduce) {
           .pxa-enter,
@@ -1112,7 +1013,6 @@ window.__ModuleLoader__.load({
           .pxa-spin,
           .pxa-skel::after { animation: none; }
           .pxa-btn:active:not(:disabled) { transform: none; }
-          .pxa-switch-knob { transition: background-color var(--pxa-mid) var(--pxa-ease); }
           .pxa-expand { transition: opacity var(--pxa-fast) linear; }
           .pxa-expand-inner { transition: none; }
           .pxa-expand.drop > .pxa-expand-inner > * { transform: none; transition: none; }
@@ -1132,49 +1032,6 @@ window.__ModuleLoader__.load({
       const pad = (n) => String(n).padStart(2, '0')
       const time = pad(d.getHours()) + ':' + pad(d.getMinutes())
       return withDate ? pad(d.getMonth() + 1) + '-' + pad(d.getDate()) + ' ' + time : time
-    }
-
-    // Context window settings. The host declares `contextWindow`, or the best
-    // matching `contextWindows` rule, as each PIXEL model's capacity; Harness
-    // compaction and its model-switch check price history against it. A value
-    // at or below the 65536-token compaction headroom would still refuse every
-    // switch, so the page rejects it (the patch file can go lower).
-    const DEFAULT_CONTEXT_WINDOW = 272000
-    const MIN_CONTEXT_WINDOW = 65537
-
-    // "272000", "272,000", "272_000", "272k", "1m", "1.5m" → integer tokens.
-    function parseTokens(text) {
-      const s = String(text).trim().toLowerCase().replace(/[,_\s]/g, '')
-      const m = /^(\d+(?:\.\d+)?)([km]?)$/.exec(s)
-      if (!m) return undefined
-      const n = Number(m[1]) * (m[2] === 'k' ? 1000 : m[2] === 'm' ? 1000000 : 1)
-      return Number.isSafeInteger(n) ? n : undefined
-    }
-
-    const formatRules = (rules) => Object.entries(rules || {}).map(([k, v]) => k + ' = ' + v).join('\n')
-
-    // One rule per line, `<model id or prefix*> = <tokens>`; blank lines and
-    // `#` comments are skipped, and a repeated id (ignoring case) keeps the
-    // last line. Returns { rules } or { error }.
-    function parseRules(text, t) {
-      const rules = {}
-      const lines = String(text).split(/\r?\n/)
-      for (let i = 0; i < lines.length; i++) {
-        const line = lines[i].trim()
-        if (!line || line.startsWith('#')) continue
-        const at = line.lastIndexOf('=')
-        const key = at > 0 ? line.slice(0, at).trim() : ''
-        const tokens = at > 0 ? parseTokens(line.slice(at + 1)) : undefined
-        if (!key || tokens === undefined || tokens < MIN_CONTEXT_WINDOW) {
-          return { error: fillText(t, 'err.ctx.line', { line: i + 1 }) }
-        }
-        if (key === '*') return { error: fillText(t, 'err.ctx.star', { line: i + 1 }) }
-        for (const existing of Object.keys(rules)) {
-          if (existing.toLowerCase() === key.toLowerCase()) delete rules[existing]
-        }
-        rules[key] = tokens
-      }
-      return { rules }
     }
 
     function Spinner(props) {
@@ -1222,200 +1079,6 @@ window.__ModuleLoader__.load({
             h('span', { className: 'pxa-row-desc', id: labelId ? labelId + '-desc' : undefined, role: live ? 'status' : undefined }, desc)),
           h('div', { className: 'pxa-row-control' }, control)),
         children)
-    }
-
-    function ContextRow(props) {
-      const { api, t, section, reload } = props
-      const stored = Number(section && section.contextWindow)
-      const currentWindow = Number.isSafeInteger(stored) && stored > 0 ? stored : DEFAULT_CONTEXT_WINDOW
-      const storedRules = section && section.contextWindows
-      const currentRules = storedRules && typeof storedRules === 'object' ? storedRules : {}
-      const sourceKey = currentWindow + '\n' + formatRules(currentRules)
-      const fresh = () => ({ window: String(currentWindow), rules: formatRules(currentRules), dirty: false, source: sourceKey })
-      const [form, setForm] = useState(fresh)
-      const [open, setOpen] = useState(false)
-      const [saving, setSaving] = useState(false)
-      // { field: 'window' | 'rules' | 'save', text }
-      const [error, setError] = useState(null)
-      // When the last save landed (0: no 「已保存」 on screen).
-      const [savedAt, setSavedAt] = useState(0)
-      const [shaking, setShaking] = useOneShot(SHAKE_MS)
-      const id = useId()
-
-      // Follow the stored value until the user edits: a host status write
-      // landing mid-edit must not wipe what they typed.
-      useEffect(() => {
-        setForm((f) => (f.dirty || f.source === sourceKey ? f : fresh()))
-      }, [sourceKey])
-      useEffect(() => {
-        if (!savedAt) return undefined
-        const timer = setTimeout(() => setSavedAt(0), SAVED_NOTICE_MS)
-        return () => clearTimeout(timer)
-      }, [savedAt])
-
-      const commit = async (windowValue, rules) => {
-        setSaving(true)
-        setError(null)
-        setSavedAt(0)
-        try {
-          await api.settings.mutate(NS, [
-            { op: 'set', path: ['contextWindow'], value: windowValue },
-            { op: 'set', path: ['contextWindows'], value: rules },
-          ])
-          const text = formatRules(rules)
-          setForm({ window: String(windowValue), rules: text, dirty: false, source: windowValue + '\n' + text })
-          setSavedAt(Date.now())
-          // Refetch the section so the summary shows the stored value even if
-          // no settings/document-updated event reaches this page.
-          if (typeof reload === 'function') void reload()
-        } catch (e) {
-          setError({ field: 'save', text: msg(e) })
-        } finally {
-          setSaving(false)
-        }
-      }
-      const reject = (field, text) => {
-        setSavedAt(0)
-        setError({ field, text })
-        setShaking(true)
-      }
-      const save = () => {
-        const windowValue = parseTokens(form.window)
-        if (windowValue === undefined || windowValue < MIN_CONTEXT_WINDOW) {
-          reject('window', t('err.ctx.default'))
-          return
-        }
-        const parsed = parseRules(form.rules, t)
-        if (parsed.error) {
-          reject('rules', parsed.error)
-          return
-        }
-        void commit(windowValue, parsed.rules)
-      }
-      const edit = (field, value) => {
-        setSavedAt(0)
-        setError((e) => (e !== null && (e.field === field || e.field === 'save') ? null : e))
-        setForm((f) => ({ ...f, [field]: value, dirty: true }))
-      }
-      const invalid = (field) => error !== null && error.field === field
-      const errorLine = (field) => (invalid(field) ? h('p', { id: id + '-err', className: 'pxa-field-err' }, error.text) : null)
-      const ruleCount = Object.keys(currentRules).length
-      const isDefault = currentWindow === DEFAULT_CONTEXT_WINDOW && ruleCount === 0
-
-      return h(SettingRow, {
-        title: t('ctx.title'),
-        desc: fillText(t, 'ctx.summary', { window: currentWindow.toLocaleString(), rules: ruleCount }),
-        control: h('button', {
-          type: 'button',
-          className: 'pxa-btn',
-          'aria-expanded': open,
-          'aria-controls': id + '-edit',
-          onClick: () => setOpen((v) => !v),
-        }, open ? t('ctx.collapse') : t('ctx.edit')),
-      },
-        h(Expand, { open, id: id + '-edit' },
-          h('div', {
-            className: 'pxa-edit' + (shaking ? ' pxa-shake' : ''),
-            onAnimationEnd: (e) => { if (e.target === e.currentTarget) setShaking(false) },
-          },
-            h('p', { className: 'pxa-hint' }, t('ctx.desc')),
-            h('div', { className: 'pxa-field' },
-              h('label', { className: 'pxa-label', htmlFor: id + '-window' }, t('ctx.default')),
-              h('input', {
-                id: id + '-window',
-                className: 'pxa-input narrow',
-                value: form.window,
-                inputMode: 'numeric',
-                placeholder: String(DEFAULT_CONTEXT_WINDOW),
-                disabled: saving,
-                'aria-invalid': invalid('window'),
-                'aria-describedby': invalid('window') ? id + '-err' : undefined,
-                onChange: (e) => edit('window', e.target.value),
-                onKeyDown: (e) => { if (e.key === 'Enter' && !saving && form.dirty) save() },
-              }),
-              errorLine('window')),
-            h('div', { className: 'pxa-field' },
-              h('label', { className: 'pxa-label', htmlFor: id + '-rules' }, t('ctx.overrides')),
-              h('textarea', {
-                id: id + '-rules',
-                className: 'pxa-textarea',
-                rows: 4,
-                value: form.rules,
-                placeholder: t('ctx.overrides.placeholder'),
-                spellCheck: false,
-                disabled: saving,
-                'aria-invalid': invalid('rules'),
-                'aria-describedby': invalid('rules') ? id + '-err' : undefined,
-                onChange: (e) => edit('rules', e.target.value),
-              }),
-              errorLine('rules'),
-              h('p', { className: 'pxa-hint' }, t('ctx.hint'))),
-            h('div', { className: 'pxa-edit-actions' },
-              h('button', {
-                type: 'button',
-                className: 'pxa-btn primary',
-                disabled: saving || !form.dirty,
-                'aria-busy': saving,
-                onClick: save,
-              }, saving ? h(Spinner) : null, saving ? t('ctx.saving') : t('ctx.save')),
-              h('button', {
-                type: 'button',
-                className: 'pxa-btn',
-                disabled: saving || (isDefault && !form.dirty),
-                onClick: () => void commit(DEFAULT_CONTEXT_WINDOW, {}),
-              }, t('ctx.reset')),
-              savedAt ? h('span', { key: savedAt, className: 'pxa-saved', role: 'status' }, h(CheckIcon), t('ctx.saved')) : null),
-            errorLine('save'))))
-    }
-
-    // GPT encrypted-reasoning passback. Off by default: the host sends the
-    // site's replay token back only when this is on (index.js serializeAssistant).
-    // The toggle writes the volatile `openaiReasoningReplay` field; the host
-    // reads it live, so it applies from the next request without a reload.
-    function ReplayRow(props) {
-      const { api, t, section, reload } = props
-      const stored = !!(section && section.openaiReasoningReplay)
-      const [busy, setBusy] = useState(false)
-      const [error, setError] = useState(null)
-      // Intended value while a write is in flight; null follows the stored one.
-      const [optimistic, setOptimistic] = useState(null)
-      const id = useId()
-      const on = optimistic === null ? stored : optimistic
-      useEffect(() => {
-        if (optimistic !== null && optimistic === stored) setOptimistic(null)
-      }, [stored, optimistic])
-
-      const toggle = () => {
-        if (busy) return
-        const value = !on
-        setBusy(true)
-        setError(null)
-        setOptimistic(value)
-        api.settings.mutate(NS, [{ op: 'set', path: ['openaiReasoningReplay'], value }])
-          .then(() => { if (typeof reload === 'function') void reload() },
-            (e) => { setOptimistic(null); setError(msg(e)) })
-          .finally(() => setBusy(false))
-      }
-
-      return h(SettingRow, {
-        title: t('replay.title'),
-        desc: t('replay.summary'),
-        labelId: id,
-        control: h('button', {
-          type: 'button',
-          className: 'pxa-switch' + (on ? ' on' : ''),
-          role: 'switch',
-          'aria-checked': on,
-          'aria-labelledby': id,
-          'aria-describedby': id + '-desc',
-          'aria-busy': busy,
-          onClick: toggle,
-        }, h('span', { className: 'pxa-switch-knob' })),
-      },
-        h(Expand, { open: on },
-          h('p', { className: 'pxa-row-note warn' }, h(AlertIcon), h('span', null, t('replay.desc')))),
-        h(Expand, { open: error !== null, role: 'status' },
-          h('p', { className: 'pxa-row-note err' }, error)))
     }
 
     // Plugin version and updates. The host does the work (it reads release
@@ -2582,8 +2245,7 @@ window.__ModuleLoader__.load({
             onAction: requestRefresh,
           }))
         }
-        block('settings', h('div', { className: 'pxa-card pxa-rows' },
-          h(ContextRow, rowProps), h(ReplayRow, rowProps), h(VersionRow, rowProps)))
+        block('version', h('div', { className: 'pxa-card pxa-rows' }, h(VersionRow, rowProps)))
         block('footer', h(AccountFooter, { t, mounted, busy: action === 'logout', error: notice, onSignOut: logout }))
       } else {
         block('login', h(LoginCard, {
