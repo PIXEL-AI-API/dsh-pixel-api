@@ -69,10 +69,16 @@ try {
   }
   out.push(`mismatches: ${mismatches}`)
 
-  out.push(`imageTarget no dims: ${JSON.stringify(fns.imageTarget({}))}`)
+  const tNoDims = fns.imageTarget({})
+  const t1920 = fns.imageTarget({ width: 1920, height: 1080 })
+  out.push(`imageTarget no dims: ${JSON.stringify(tNoDims)}`)
   out.push(`imageTarget zero dims: ${JSON.stringify(fns.imageTarget({ width: 0, height: 0 }))}`)
-  out.push(`imageTarget 1920x1080: ${JSON.stringify(fns.imageTarget({ width: 1920, height: 1080 }))}`)
+  out.push(`imageTarget 1920x1080: ${JSON.stringify(t1920)}`)
   out.push(`imageTarget 800x600: ${JSON.stringify(fns.imageTarget({ width: 800, height: 600 }))}`)
+  const hasDualFields = [tNoDims, t1920].every((t) =>
+    t.maxBytes === 1500000 && t.maxImageBytes === 1500000 && t.imageTargetBytes === 1500000)
+  out.push(`dual 0.2/0.3 imageTarget fields: ${hasDualFields ? 'ok' : 'MISMATCH'}`)
+  if (mismatches > 0 || !hasDualFields) process.exitCode = 1
 } catch (error) {
   out.push(`ERROR ${error && error.message}`)
 }

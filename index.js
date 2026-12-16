@@ -28,7 +28,15 @@
 // so instanceof checks (LlmError etc.) hold against the host's own copies.
 import { dirname, join } from 'node:path'
 import { pathToFileURL } from 'node:url'
-import { createHash, randomUUID } from 'node:crypto'
+import {
+  constants as cryptoConstants,
+  createCipheriv,
+  createHash,
+  createPublicKey,
+  publicEncrypt,
+  randomBytes,
+  randomUUID,
+} from 'node:crypto'
 import { appendFileSync, mkdirSync, readFileSync, statSync, renameSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { execFile } from 'node:child_process'
@@ -398,6 +406,162 @@ class CredentialWriteError extends LlmError {
     this.name = 'CredentialWriteError'
   }
 }
+// Password login rejected by the site's 429 lockout (LOGIN_RATE_LIMITED).
+// Carries the server's Retry-After window so loginFlow honours it directly
+// instead of guessing an unrelated local exponential delay.
+class LoginRateLimitError extends Error {
+  constructor(message, waitMs) {
+    super(message)
+    this.name = 'LoginRateLimitError'
+    this.waitMs = waitMs
+  }
+}
+// Self-hosted LocalCaptcha escalated to an interactive jigsaw slider puzzle.
+// Never auto-solved: surfaced to the settings UI so the user completes it.
+class SliderRequiredError extends Error {
+  constructor(challenge, message = '需要完成滑块人机验证，请在下方拖动滑块后重试') {
+    super(message)
+    this.name = 'SliderRequiredError'
+    this.challenge = challenge
+  }
+}
+
+// Local host bridge endpoints (mounted only when `webServer` is present).
+// Keeps rich plaza metadata (~350 groups), pending price changes, favorites,
+// slider captcha verification, and SMS auth out of cordis.patch.yml.
+const BRIDGE_META_PATH = '/__pixel_api/meta'
+const BRIDGE_ACTION_PATH = '/__pixel_api/action'
+const BRIDGE_MAX_BODY_BYTES = 64 * 1024
+const BRIDGE_HEADER = 'x-requested-with'
+const BRIDGE_HEADER_VALUE = 'pixel-api'
+
+// Chat-compatible endpoint types from /api/pricing supported_endpoint_types
+// (new-api-main relaykit/types/endpoint_type.go). Non-chat models (image,
+// video, embeddings, rerank, search/fetch) are excluded from the chat picker.
+const CHAT_ENDPOINT_TYPES = new Set(['openai', 'openai-response', 'anthropic', 'gemini'])
+
+// Site status (display + auth capabilities) cache TTL.
+const SITE_STATUS_TTL_MS = 60_000
+// Pending price changes cache TTL.
+const PRICE_CHANGES_TTL_MS = 60_000
+const DEFAULT_SITE_FLAGS = {
+  passwordLoginEnabled: true,
+  passwordLoginEncryptionEnabled: false,
+  localCaptchaEnabled: false,
+  localCaptchaLoginEnabled: false,
+  turnstileCheck: false,
+  aliyunCaptchaEnabled: false,
+  smsVerification: false,
+  smsSendInterval: 60,
+  smsCodeLength: 6,
+}
+
+// Encrypt a plaintext login password with the site's RSA-OAEP public key
+// (new-api-main common/password_crypto.go DecryptPassword):
+//   - UTF-8 <= modulusBytes - 66: standard Base64 of RSA-OAEP(SHA-256)
+//   - longer Unicode passwords: v2.<wrappedKey>.<nonce12>.<aes256gcm+tag16>
+//     with OAEP label "password-v2" and GCM AAD "password-v2:<kid>".
+function encryptLoginPassword(password, kid, publicKeyPem) {
+  const keyObj = createPublicKey(publicKeyPem)
+  const modulusBits = keyObj.asymmetricKeyDetails?.modulusLength ?? 2048
+  const modulusBytes = Math.floor(modulusBits / 8)
+  const plain = Buffer.from(String(password), 'utf8')
+  if (plain.length <= modulusBytes - 66) {
+    return publicEncrypt({
+      key: keyObj,
+      padding: cryptoConstants.RSA_PKCS1_OAEP_PADDING,
+      oaepHash: 'sha256',
+    }, plain).toString('base64')
+  }
+  const secret = randomBytes(32)
+  const nonce = randomBytes(12)
+  const wrapped = publicEncrypt({
+    key: keyObj,
+    padding: cryptoConstants.RSA_PKCS1_OAEP_PADDING,
+    oaepHash: 'sha256',
+    oaepLabel: Buffer.from('password-v2', 'utf8'),
+  }, secret)
+  const cipher = createCipheriv('aes-256-gcm', secret, nonce)
+  cipher.setAAD(Buffer.from(`password-v2:${kid}`, 'utf8'))
+  const ciphertext = Buffer.concat([cipher.update(plain), cipher.final(), cipher.getAuthTag()])
+  return ['v2', wrapped.toString('base64'), nonce.toString('base64'), ciphertext.toString('base64')].join('.')
+}
+
+// Whether SHA-256 digest `buf` begins with at least `bits` zero bits.
+function hasLeadingZeroBits(buf, bits) {
+  const full = Math.floor(bits / 8)
+  for (let i = 0; i < full; i++) {
+    if (buf[i] !== 0) return false
+  }
+  const rem = bits % 8
+  if (rem === 0) return true
+  return (buf[full] >> (8 - rem)) === 0
+}
+
+// Compute a nonce satisfying SHA-256(`${salt}:${nonce}`) leading zero bits for
+// the PIXEL main site's first-party LocalCaptcha PoW challenge. Yields every
+// 4096 attempts so the host event loop stays responsive.
+async function solveLocalCaptchaPoW(salt, difficulty, signal) {
+  const diff = Number(difficulty)
+  if (typeof salt !== 'string' || salt.length === 0 || !Number.isSafeInteger(diff) || diff < 1 || diff > 24) {
+    throw new Error('人机验证参数异常，请稍后重试')
+  }
+  const maxAttempts = 1 << 24
+  for (let n = 0; n < maxAttempts; n++) {
+    if ((n & 4095) === 0 && n > 0) {
+      if (signal?.aborted) throw signal.reason ?? new Error('已取消')
+      await new Promise((resolve) => setImmediate(resolve))
+    }
+    const nonce = n.toString(36)
+    const digest = createHash('sha256').update(`${salt}:${nonce}`).digest()
+    if (hasLeadingZeroBits(digest, diff)) return nonce
+  }
+  throw new Error('人机验证计算超时，请重试')
+}
+
+// Mainland China mobile number normalization, matching new-api-main model/user.go.
+function normalizeMainlandPhone(raw) {
+  let s = String(raw ?? '').replace(/[\s-]+/g, '')
+  if (s.startsWith('+')) s = s.slice(1)
+  if (s.length === 13 && s.startsWith('86')) s = s.slice(2)
+  return /^1[3-9]\d{9}$/.test(s) ? s : ''
+}
+
+// Whether a /api/pricing entry exposes at least one chat-compatible endpoint.
+// Entries without supported_endpoint_types (legacy server/tests) are kept.
+function isChatPricingItem(item) {
+  const endpoints = item?.supported_endpoint_types
+  if (!Array.isArray(endpoints) || endpoints.length === 0) return true
+  return endpoints.some((ep) => CHAT_ENDPOINT_TYPES.has(String(ep).toLowerCase()))
+}
+
+// Build a model rank map from /api/pricing model_order (recommended first,
+// then requests for any remaining models).
+function buildModelRank(modelOrder) {
+  const rank = new Map()
+  if (!isRecord(modelOrder)) return rank
+  for (const list of [modelOrder.recommended, modelOrder.requests]) {
+    if (!Array.isArray(list)) continue
+    for (const id of list) {
+      if (typeof id === 'string' && id.length > 0 && !rank.has(id)) {
+        rank.set(id, rank.size)
+      }
+    }
+  }
+  return rank
+}
+
+// Sort model ids using the site's model_order rank map, preserving original
+// relative order for unranked models.
+function sortModelIds(ids, modelRank) {
+  const list = [...ids]
+  if (!modelRank || modelRank.size === 0) return list
+  return list
+    .map((id, index) => ({ id, index, rank: modelRank.has(id) ? modelRank.get(id) : Number.MAX_SAFE_INTEGER }))
+    .sort((a, b) => a.rank - b.rank || a.index - b.index)
+    .map((entry) => entry.id)
+}
+
 const NS = 'pixel-api'
 const ROUTE_PREFIX = 'pixel/'
 const REFRESH_COOKIE = 'new_api_refresh'
@@ -552,11 +716,24 @@ function imageTarget(ref) {
   const height = Number(ref?.height)
   // A source without usable intrinsic dimensions (older attachment) still needs
   // a positive size: fall back to a square target and let the store scale.
+  // Carries both DSH 0.2 (`maxBytes`) and DSH 0.3 (`maxImageBytes` /
+  // `imageTargetBytes`) fields so readImageRequest works across both runtimes.
   if (!Number.isFinite(width) || width <= 0 || !Number.isFinite(height) || height <= 0) {
-    return { width: IMAGE_FALLBACK_EDGE, height: IMAGE_FALLBACK_EDGE, maxBytes: IMAGE_MAX_BYTES }
+    return {
+      width: IMAGE_FALLBACK_EDGE,
+      height: IMAGE_FALLBACK_EDGE,
+      maxBytes: IMAGE_MAX_BYTES,
+      maxImageBytes: IMAGE_MAX_BYTES,
+      imageTargetBytes: IMAGE_MAX_BYTES,
+    }
   }
   const scale = requestImageDimensions ?? fallbackImageDimensions
-  return { ...scale(width, height, IMAGE_MAX_PIXELS), maxBytes: IMAGE_MAX_BYTES }
+  return {
+    ...scale(width, height, IMAGE_MAX_PIXELS),
+    maxBytes: IMAGE_MAX_BYTES,
+    maxImageBytes: IMAGE_MAX_BYTES,
+    imageTargetBytes: IMAGE_MAX_BYTES,
+  }
 }
 
 // One retained image as an OpenAI `image_url` part. A data URL, because the
@@ -756,6 +933,21 @@ async function serializeMessages(messages, images, target) {
       if (text.length > 0) wire.push({ role: 'system', content: text })
       continue
     }
+    // Harness 0.3.0 carries mid-conversation instructions / tool updates under
+    // role 'developer'. Mirror official llm-pi-ai by forwarding text blocks as
+    // a system message (non-OpenAI upstreams reject role 'developer'), ignoring
+    // tool-addition / tool-removal metadata blocks already projected by runtime.
+    if (message.role === 'developer') {
+      if (contentHasImage(message.content)) {
+        throw new LlmError('pixel-api: a developer message cannot carry an image', 'UNSUPPORTED_CONTENT')
+      }
+      const text = message.content
+        .filter((block) => block.type === 'text' && block.text.length > 0)
+        .map((block) => block.text)
+        .join('\n\n')
+      if (text.length > 0) wire.push({ role: 'system', content: text })
+      continue
+    }
     if (message.role === 'assistant') {
       wire.push(serializeAssistant(message, target))
       continue
@@ -778,15 +970,20 @@ async function serializeMessages(messages, images, target) {
 }
 
 // ---------------------------------------------------------------------------
-// Claude prompt caching. The site's chat→Claude conversion keeps cache_control
-// on a text part of system / user / assistant content and on a tool message's
-// array content, but drops it from tool definitions. So the plugin marks two
-// breakpoints — the system prompt and the last conversation message — exactly
-// as the shipped pi-ai openai-completions adapter does for anthropic upstreams,
-// and leaves tools unmarked. Only claude routes are touched.
+// Claude prompt caching. The site's chat→Claude conversion
+// (new-api-main relaykit/relayconvert/internal/oai_chat/to_claude_messages_req.go)
+// preserves cache_control on tool definitions, on system / user / assistant
+// text parts, and on a tool message's array content. Marking the last tool,
+// the first system prompt, and the last conversation message uses at most 3
+// breakpoints (within Anthropic's 4-breakpoint limit) so DSH's large tool
+// schema prefix hits cache too. Only claude routes are touched.
 // ---------------------------------------------------------------------------
 
 const CACHE_CONTROL = { type: 'ephemeral' }
+
+// Matches new-api-main setting/operation_setting/channel_affinity_setting.go
+// DefaultCodexAffinityModelRegex for prompt_cache_key pass-through.
+const PROMPT_CACHE_KEY_MODEL = /^(?:.*\/)?(?:gpt-|chatgpt-|codex-|o[1-9](?:[-_].*|$)|computer-use-|grok-)/i
 
 // Add one cache breakpoint to a wire message in place. A non-empty string body
 // becomes a single text part carrying it; an array body takes it on its last
@@ -810,9 +1007,13 @@ function markCacheBreakpoint(message) {
   return false
 }
 
-// Mark the first system message and the last user / assistant / tool message,
-// the two the Claude conversion keeps. Tools stay unmarked. Mutates `messages`.
-function markClaudeCache(messages) {
+// Mark the last tool definition (when present), the first system message, and
+// the last user / assistant / tool message. Mutates `messages` and `tools`.
+function markClaudeCache(messages, tools) {
+  if (Array.isArray(tools) && tools.length > 0) {
+    const last = tools.length - 1
+    tools[last] = { ...tools[last], cache_control: CACHE_CONTROL }
+  }
   const system = messages.find((message) => message.role === 'system')
   if (system !== undefined) markCacheBreakpoint(system)
   for (let i = messages.length - 1; i >= 0; i--) {
@@ -830,13 +1031,13 @@ async function serializeRequest(options, group, images, openaiReasoningReplay) {
   }
   const target = { provider: options.provider, model: options.model, openaiReasoningReplay }
   messages.push(...await serializeMessages(options.messages, images, target))
-  // Claude routes get cache breakpoints; every other model's body is unchanged.
-  if (/claude/i.test(options.model)) markClaudeCache(messages)
 
   const tools = options.tools?.map((tool) => ({
     type: 'function',
     function: { name: tool.name, description: tool.description, parameters: tool.parameters },
   }))
+  // Claude routes get cache breakpoints; every other model's body is unchanged.
+  if (/claude/i.test(options.model)) markClaudeCache(messages, tools)
 
   return {
     model: options.model,
@@ -852,11 +1053,11 @@ async function serializeRequest(options, group, images, openaiReasoningReplay) {
     // each upstream format (Claude output_config, Gemini thinkingConfig) and a
     // model without thinking support answers its own error, surfaced verbatim.
     ...(options.reasoningEffort === undefined ? {} : { reasoning_effort: options.reasoningEffort }),
-    // The session id as the upstream's prompt cache key, GPT models only — the
-    // site passes it through to the Responses/Codex upstream. Clamped to 64
-    // code points, the same bound the shipped pi-ai adapter's
-    // clampOpenAIPromptCacheKey uses. It is an opaque id, no conversation text.
-    ...(/^gpt-/i.test(options.model) && options.sessionId !== undefined
+    // The session id as the upstream's prompt cache key for OpenAI/Codex/Grok
+    // families — the site passes it through to Responses/Codex upstreams.
+    // Clamped to 64 code points, matching pi-ai's clampOpenAIPromptCacheKey.
+    // It is an opaque id, never conversation text.
+    ...(PROMPT_CACHE_KEY_MODEL.test(options.model) && options.sessionId !== undefined
       ? { prompt_cache_key: Array.from(String(options.sessionId)).slice(0, 64).join('') }
       : {}),
   }
@@ -939,8 +1140,19 @@ async function* parseSse(stream, onComment, facts) {
 // content-safety stops (its DeepSeek adapter's `refusal`); earlier runtimes
 // carry the same string as an ordinary provider code.
 const CONTENT_REFUSED_CODE = 'CONTENT_REFUSED'
-// OpenAI error codes the site's content-policy category returns.
-const REFUSAL_ERROR_CODES = new Set(['content_policy_violation', 'content_filter', 'invalid_prompt', 'cyber_policy'])
+// OpenAI / gateway error codes that represent a content-policy or moderation
+// refusal (new-api-main pkg/errpresent + relaykit/types/error.go).
+const REFUSAL_ERROR_CODES = new Set([
+  'content_policy_violation',
+  'content_filter',
+  'invalid_prompt',
+  'cyber_policy',
+  'prompt_blocked',
+  'sensitive_words_detected',
+  'request_rejected',
+  'response_rejected',
+  'violation_fee.grok.csam',
+])
 // Sentinel finish: the stream is ended as a CONTENT_REFUSED failure at [DONE].
 const REFUSED = Symbol('pixel-api refused')
 
@@ -987,10 +1199,11 @@ function mapUsage(usage) {
   write = Math.min(write, prompt - read)
   const total = count(usage.total_tokens)
   // completion_tokens already counts the reasoning (the site adds Gemini's
-  // thoughts in; OpenAI's output includes it), and the Harness reads
-  // reasoningTokens as that part of outputTokens, dropping a usage whose
-  // reasoning exceeds its output. The site sends 0 when the upstream does not
-  // break reasoning out (Claude), so only a positive count that fits is kept.
+  // thoughts in, maps Claude thinking_tokens into reasoning_tokens, and
+  // OpenAI's output includes it), and the Harness reads reasoningTokens as
+  // that part of outputTokens, dropping a usage whose reasoning exceeds its
+  // output. The site sends 0 when an upstream does not break reasoning out,
+  // so only a positive count that fits is kept.
   const reasoning = count(usage.completion_tokens_details?.reasoning_tokens)
   return {
     inputTokens: prompt - read - write,
@@ -1164,12 +1377,39 @@ async function* translate(payloads, facts) {
 const PRICE_CONFIRMATION_REQUIRED_CODE = 'PRICE_CONFIRMATION_REQUIRED'
 // The upstream blocked this conversation; not retried: the same session fails every time, only a new one gets through.
 const SESSION_BLOCKED_CODE = 'SESSION_BLOCKED'
-// The site denies this account the group (blocked, outside its open hours …); not retried: a repeat is denied the same way.
+// Encrypted reasoning / session continuation state rejected by upstream (e.g.
+// request routed to a different upstream account); not retried: user should
+// start a new session or disable GPT encrypted-reasoning passback.
+const INVALID_ENCRYPTED_CONTENT_CODE = 'INVALID_ENCRYPTED_CONTENT'
+// The site denies this account the group (blocked, outside its open hours,
+// token price/ratio cap exceeded …); not retried: a repeat is denied the same way.
 const ACCESS_DENIED_CODE = 'ACCESS_DENIED'
+// The requested model is not configured / not served on this group (404);
+// matches DSH 0.3 LLM_FAILURE_CODES.UNKNOWN_MODEL and is never retried.
+const UNKNOWN_MODEL_CODE = 'UNKNOWN_MODEL'
 // Site codes that decide the class whatever the status: a member limit answers
 // 429, yet no wait short of its reset lifts it.
 const QUOTA_ERROR_CODES = new Set(['insufficient_user_quota', 'pre_consume_token_quota_failed', 'room_member_limit_exceeded'])
 const PRICE_CHANGED_ERROR_CODES = new Set(['group_ratio_changed', 'model_price_changed'])
+const INVALID_ENCRYPTED_CONTENT_CODES = new Set([
+  'invalid_encrypted_content',
+  'codex_session_failover_context_required',
+  'session_cannot_continue',
+  'codex_session_identity_conflict',
+])
+const ACCESS_DENIED_ERROR_CODES = new Set([
+  'access_denied',
+  'token_ratio_cap_exceeded',
+  'token_price_cap_exceeded',
+])
+const RETRYABLE_GATEWAY_SERVER_CODES = new Set([
+  'moderation_unavailable',
+  'moderation_invalid_result',
+  'request_plugin_failed',
+  'model_not_available',
+])
+const UNSUPPORTED_CONTENT_ERROR_CODES = new Set(['moderation_unsupported_input'])
+const INVALID_REQUEST_ERROR_CODES = new Set(['moderation_input_limit_exceeded'])
 
 // `status` is undefined for a stream error frame (that response was a 200).
 function providerErrorCode(status, error) {
@@ -1178,7 +1418,16 @@ function providerErrorCode(status, error) {
   if (QUOTA_ERROR_CODES.has(key)) return QUOTA_EXCEEDED_CODE
   if (PRICE_CHANGED_ERROR_CODES.has(key)) return PRICE_CONFIRMATION_REQUIRED_CODE
   if (key === 'session_blocked') return SESSION_BLOCKED_CODE
-  if (key === 'access_denied') return ACCESS_DENIED_CODE
+  if (INVALID_ENCRYPTED_CONTENT_CODES.has(key)) return INVALID_ENCRYPTED_CONTENT_CODE
+  if (ACCESS_DENIED_ERROR_CODES.has(key)) return ACCESS_DENIED_CODE
+  if (UNSUPPORTED_CONTENT_ERROR_CODES.has(key)) return 'UNSUPPORTED_CONTENT'
+  if (INVALID_REQUEST_ERROR_CODES.has(key)) return 'INVALID_REQUEST'
+  if (RETRYABLE_GATEWAY_SERVER_CODES.has(key)) return 'SERVER'
+  if (key === 'model_not_found') {
+    // new-api returns 503 when a model is configured but its channel pool is
+    // temporarily exhausted (retryable) and 404 when the model is unconfigured.
+    return status === 503 || error?.type === 'server_error' ? 'SERVER' : UNKNOWN_MODEL_CODE
+  }
   // Classify on code, type and message together, as the runtime's classifiers
   // expect. The site tags a context overflow with code context_length_exceeded
   // but may pass the upstream's own wording through as the message (Claude
@@ -1230,6 +1479,12 @@ class PixelAdapter extends LlmAdapter {
     return { id: provider, name: route?.name ?? provider }
   }
 
+  // Harness 0.3.0 queries this synchronously for token-meter / image-offload
+  // projection; matches the exact target passed to readImageRequest().
+  imageRequestTarget(_provider, _model, image) {
+    return imageTarget(image)
+  }
+
   async listModels(provider) {
     const route = this.deps.routes().get(provider)
     if (!route) return []
@@ -1240,7 +1495,7 @@ class PixelAdapter extends LlmAdapter {
     if (route.account) return this.deps.groupModels(route.group, provider).catch(() => [])
     const catalog = this.deps.catalog()
     if (catalog) {
-      const ids = [...(catalog.byGroup.get(route.group) ?? [])]
+      const ids = sortModelIds(catalog.byGroup.get(route.group) ?? [], catalog.modelRank)
       return ids.map((id) => ({
         provider,
         id,
@@ -1271,17 +1526,43 @@ class PixelAdapter extends LlmAdapter {
     }
   }
 
+  // Harness 0.3.0 calls prepareCall so model metadata and stream dispatch bind
+  // to one consistent settings snapshot even if volatile edits land in between.
+  async prepareCall(provider, model, signal) {
+    signal?.throwIfAborted()
+    const route = this.deps.routes().get(provider)
+    const openaiReasoningReplay = this.deps.openaiReasoningReplay()
+    const resolved = await this.resolveModel(provider, model)
+    return {
+      model: resolved,
+      stream: (options) => this.streamWithSnapshot(options, { route, openaiReasoningReplay }),
+    }
+  }
+
   async *stream(options) {
-    const route = this.deps.routes().get(options.provider)
+    yield* this.streamWithSnapshot(options, undefined)
+  }
+
+  async *streamWithSnapshot(options, snapshot) {
+    const route = snapshot?.route ?? this.deps.routes().get(options.provider)
     if (!route) {
       throw new LlmError(`pixel-api: provider "${options.provider}" is not routed`, 'NO_ADAPTER')
     }
+    const openaiReasoningReplay = snapshot !== undefined
+      ? snapshot.openaiReasoningReplay
+      : this.deps.openaiReasoningReplay()
     const consumer = new AbortController()
     const upstream = options.signal === undefined
       ? consumer.signal
       : AbortSignal.any([options.signal, consumer.signal])
     using watchdog = idleWatchdog(upstream, STREAM_IDLE_TIMEOUT_MS, STREAM_IDLE_TIMEOUT_CODE)
-    const iterator = this.request(options, route.group, watchdog.signal, () => watchdog.pulse())[Symbol.asyncIterator]()
+    const iterator = this.request(
+      options,
+      route.group,
+      watchdog.signal,
+      () => watchdog.pulse(),
+      openaiReasoningReplay,
+    )[Symbol.asyncIterator]()
     let exhausted = false
     try {
       while (true) {
@@ -1313,8 +1594,8 @@ class PixelAdapter extends LlmAdapter {
     }
   }
 
-  async *request(options, group, signal, onComment) {
-    const payload = JSON.stringify(await serializeRequest(options, group, this.deps.images(), this.deps.openaiReasoningReplay()))
+  async *request(options, group, signal, onComment, openaiReasoningReplay) {
+    const payload = JSON.stringify(await serializeRequest(options, group, this.deps.images(), openaiReasoningReplay))
     let response
     // A stale access token answers 401 once: invalidate it, re-resolve the
     // session (refresh or re-login), and retry the identical payload.
@@ -1358,8 +1639,10 @@ class PixelAdapter extends LlmAdapter {
       } catch {
         // Only swallow error-body parsing: the HTTP status still identifies the failure.
       }
+      const code = providerErrorCode(response.status, providerError)
+      if (code === PRICE_CONFIRMATION_REQUIRED_CODE) this.deps.onPriceConfirmationRequired?.()
       const delay = retryAfterMs(response.headers.get('retry-after'))
-      throw new LlmError(message, providerErrorCode(response.status, providerError), {
+      throw new LlmError(message, code, {
         status: response.status,
         ...(delay === undefined ? {} : { providerRetryAfterMs: delay }),
         ...facts,
@@ -1374,7 +1657,11 @@ class PixelAdapter extends LlmAdapter {
       // A body read that dies mid-stream is a transport failure of this
       // response, so it keeps the request id. Aborts pass through untouched:
       // stream() tells a timeout from a cancel by the signals.
-      if (error instanceof LlmError || signal.aborted) throw error
+      if (error instanceof LlmError) {
+        if (error.code === PRICE_CONFIRMATION_REQUIRED_CODE) this.deps.onPriceConfirmationRequired?.()
+        throw error
+      }
+      if (signal.aborted) throw error
       throw new LlmError(`pixel-api: stream to ${SITE} failed`, 'TRANSPORT', { cause: error, ...facts })
     }
   }
@@ -1425,6 +1712,17 @@ export function apply(ctx, config) {
     groupModels: new Map(),
     // group key -> timestamp before which a failed lookup is not retried
     groupFailures: new Map(),
+    // route id (`pixel/<group>`) -> rich plaza metadata from /api/user/self/groups
+    // (kept in memory and served over the local webServer bridge; never written to YAML).
+    groupMeta: new Map(),
+    // Pending group-ratio and model-price changes awaiting user acknowledgement.
+    priceChanges: { groupRatio: [], modelPrice: [], updatedAt: 0, error: '' },
+    // Active interactive slider challenges awaiting user drag (challengeId -> { scene, salt, difficulty, expiresAt }).
+    pendingChallenges: new Map(),
+    // Latest slider challenge surfaced during a credential-driven login (cleared on verify/cancel/login).
+    pendingSlider: null,
+    // Single-use verified LocalCaptcha tokens ready for the next matching scene call.
+    readyCaptchaTokens: new Map(),
   }
   const accessFresh = () =>
     state.accessToken !== '' && state.accessExpiresAt - ACCESS_REFRESH_MARGIN_MS > Date.now()
@@ -1751,6 +2049,7 @@ export function apply(ctx, config) {
     state.sid = data.session?.sid ?? ''
     state.user = data.user?.username ?? ''
     state.challenge = null
+    state.pendingSlider = null
   }
 
   const apiJson = async (path, init) => {
@@ -1784,16 +2083,208 @@ export function apply(ctx, config) {
     return { res, body }
   }
 
+  // Site display settings & auth capabilities (/api/status). Display settings
+  // stay cached across the fiber; auth capability flags refresh after
+  // SITE_STATUS_TTL_MS so admin toggles (RSA encryption, LocalCaptcha, SMS) are
+  // picked up promptly.
+  let siteStatusCache = null
+  const loadSiteStatus = async (force = false) => {
+    const now = Date.now()
+    if (!force && siteStatusCache && now - siteStatusCache.fetchedAt < SITE_STATUS_TTL_MS) {
+      return siteStatusCache
+    }
+    const { body } = await apiJson('/api/status')
+    if (!body?.success) {
+      return siteStatusCache ?? { display: DEFAULT_DISPLAY, flags: { ...DEFAULT_SITE_FLAGS }, fetchedAt: 0 }
+    }
+    const d = body.data ?? {}
+    siteStatusCache = {
+      display: {
+        perUnit: Number(d.quota_per_unit) || DEFAULT_DISPLAY.perUnit,
+        type: d.quota_display_type || (d.display_in_currency === false ? 'TOKENS' : 'USD'),
+        usdRate: Number(d.usd_exchange_rate) || 1,
+        symbol: d.custom_currency_symbol || '¤',
+        customRate: Number(d.custom_currency_exchange_rate) || 1,
+      },
+      flags: {
+        passwordLoginEnabled: d.password_login_enabled !== false,
+        passwordLoginEncryptionEnabled: d.password_login_encryption_enabled === true,
+        localCaptchaEnabled: d.local_captcha_enabled === true,
+        localCaptchaLoginEnabled: d.local_captcha_login_enabled === true,
+        turnstileCheck: d.turnstile_check === true,
+        aliyunCaptchaEnabled: d.aliyun_captcha_enabled === true,
+        smsVerification: d.sms_verification === true,
+        smsSendInterval: Number(d.sms_send_interval) || DEFAULT_SITE_FLAGS.smsSendInterval,
+        smsCodeLength: Number(d.sms_code_length) || DEFAULT_SITE_FLAGS.smsCodeLength,
+      },
+      fetchedAt: now,
+    }
+    return siteStatusCache
+  }
+  const loadDisplay = async () => (await loadSiteStatus()).display
+
+  const pruneChallenges = () => {
+    const now = Date.now()
+    for (const [id, entry] of state.pendingChallenges) {
+      if (entry.expiresAt <= now) state.pendingChallenges.delete(id)
+    }
+    while (state.pendingChallenges.size > 16) {
+      const oldest = state.pendingChallenges.keys().next().value
+      state.pendingChallenges.delete(oldest)
+    }
+    for (const [scene, entry] of state.readyCaptchaTokens) {
+      if (entry.expiresAt <= now) state.readyCaptchaTokens.delete(scene)
+    }
+    if (state.pendingSlider && state.pendingSlider.expiresAt <= now) {
+      state.pendingSlider = null
+    }
+  }
+
+  const takeReadyCaptchaToken = (scene) => {
+    pruneChallenges()
+    const entry = state.readyCaptchaTokens.get(scene)
+    if (!entry) return ''
+    state.readyCaptchaTokens.delete(scene)
+    return entry.token
+  }
+
+  // Obtain a single-use X-Local-Captcha-Token for `scene`. PoW challenges are
+  // solved locally; slider challenges are NEVER auto-solved — they are stored
+  // for the user to complete interactively in the settings UI.
+  const solveCaptchaOrRequestSlider = async (scene, providedToken) => {
+    if (isNonEmptyString(providedToken)) return { token: providedToken }
+    const cached = takeReadyCaptchaToken(scene)
+    if (cached) return { token: cached }
+    const { res, body } = await apiJson('/api/captcha/challenge', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ scene }),
+    })
+    if (!body?.success) {
+      if (body?.code === 'LOCAL_CAPTCHA_DISABLED') return { token: '' }
+      throw new SiteError(body?.message || '人机验证服务不可用，请稍后重试', res.status || 503)
+    }
+    const ch = body.data ?? {}
+    if (!isNonEmptyString(ch.challenge_id) || !isNonEmptyString(ch.salt)) {
+      throw new Error('主站返回的人机验证数据不完整，请重试')
+    }
+    const expiresAt = Date.now() + (Number(ch.expires_in) || 120) * 1000
+    if (ch.mode === 'slider') {
+      pruneChallenges()
+      state.pendingChallenges.set(ch.challenge_id, {
+        scene,
+        salt: ch.salt,
+        difficulty: Number(ch.difficulty) || 15,
+        expiresAt,
+      })
+      const sliderChallenge = {
+        challengeId: ch.challenge_id,
+        scene,
+        bgImage: String(ch.bg_image ?? ''),
+        pieceImage: String(ch.piece_image ?? ''),
+        pieceY: Number(ch.piece_y) || 0,
+        bgWidth: Number(ch.bg_width) || 320,
+        bgHeight: Number(ch.bg_height) || 160,
+        pieceSize: Number(ch.piece_size) || 60,
+        expiresAt,
+      }
+      return { slider: sliderChallenge }
+    }
+    const nonce = await solveLocalCaptchaPoW(ch.salt, Number(ch.difficulty) || 17)
+    const verify = await apiJson('/api/captcha/verify', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ challenge_id: ch.challenge_id, nonce }),
+    })
+    if (!verify.body?.success || !isNonEmptyString(verify.body?.data?.token)) {
+      throw new Error(verify.body?.message || '人机验证未通过，请重试')
+    }
+    return { token: verify.body.data.token }
+  }
+
+  // Complete a user-dragged interactive slider challenge: compute the required
+  // PoW nonce for that challenge and forward the user's real sliderX + track.
+  const verifySliderChallenge = async ({ challengeId, sliderX, track }) => {
+    pruneChallenges()
+    const id = String(challengeId ?? '').trim()
+    const entry = state.pendingChallenges.get(id)
+    if (!entry) throw new Error('验证拼图已过期，请刷新后重试')
+    const x = Math.round(Number(sliderX))
+    if (!Number.isFinite(x)) throw new Error('滑块位置无效，请重新拖动')
+    const cleanTrack = Array.isArray(track)
+      ? track.slice(0, 1000).map((pt) => ({
+        x: Math.round(Number(pt?.x) || 0),
+        y: Math.round(Number(pt?.y) || 0),
+        t: Math.max(0, Math.round(Number(pt?.t) || 0)),
+      }))
+      : []
+    const nonce = await solveLocalCaptchaPoW(entry.salt, entry.difficulty)
+    state.pendingChallenges.delete(id)
+    const { res, body } = await apiJson('/api/captcha/verify', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        challenge_id: id,
+        nonce,
+        slider_x: x,
+        track: cleanTrack,
+      }),
+    })
+    if (!body?.success || !isNonEmptyString(body?.data?.token)) {
+      throw new Error(body?.message || `滑块验证未通过 (HTTP ${res.status})`)
+    }
+    const token = body.data.token
+    const expiresIn = Number(body.data.expires_in) || 120
+    if (entry.scene === 'login') {
+      state.readyCaptchaTokens.set('login', { token, expiresAt: Date.now() + expiresIn * 1000 })
+      state.pendingSlider = null
+    }
+    return { token, expiresIn, scene: entry.scene }
+  }
+
+  // Handle `require_verification: true` returned by password login or SMS login.
+  // Validates `data.methods` when present so Passkey-only or locked accounts get
+  // an immediate, actionable message instead of a dead-end TOTP prompt.
+  const handleVerificationChallenge = (data, displayUser) => {
+    if (Array.isArray(data.methods)) {
+      const totp = data.methods.find((item) => item?.method === '2fa')
+      if (!totp) {
+        throw new Error('该账号仅启用了 Passkey 两步验证，插件暂不支持 Passkey，请先在主站绑定验证器（2FA）后再登录')
+      }
+      if (totp.available === false) {
+        throw new Error(totp.reason ? `两步验证暂不可用：${totp.reason}` : '该账号的两步验证暂不可用，请稍后重试')
+      }
+    }
+    state.challenge = {
+      flowToken: data.flow_token,
+      expiresAt: Number(data.expires_at) || 0,
+      user: displayUser,
+    }
+    writeAuth({ state: '2fa', message: '该账号启用了两步验证，请输入 TOTP 验证码', user: displayUser, groups: [] })
+  }
+
+  // Persist a non-empty username into config when signing in via SMS (the
+  // password login path already writes username before storing the credential).
+  const persistUsername = async (value) => {
+    const clean = String(value ?? '').trim()
+    if (!clean || clean === (sectionOf().username ?? '').trim()) return
+    const editor = ctx.get('configEditor')
+    const entry = ctx.fiber?.entry
+    if (editor === undefined || entry === undefined) return
+    await outsideHmr(() => editor.edit(entry, (raw) => ({ ...(raw ?? {}), username: clean }))).catch(() => {})
+  }
+
   // Login backoff: a password login the site answered with a failure (a
   // refusal, a non-JSON 5xx page) blocks further automatic attempts for the
   // SAME username+password (compared by hash, never stored in clear) with
   // exponential delay. A site that could not be reached (SiteError status 0,
-  // a timeout included) is not counted: it says nothing about the password.
-  // Changing the password or username resets it.
+  // a timeout included), a CredentialWriteError, or an interactive slider
+  // prompt is not counted: none says anything about the password. A 429
+  // LOGIN_RATE_LIMITED honours the server's Retry-After window directly.
   const loginGuard = { key: '', failures: 0, until: 0 }
   const loginKey = (username, password) =>
     createHash('sha256').update(`${username}\u0000${password}`).digest('hex')
-  const loginFlow = async (username, password) => {
+  const loginFlow = async (username, password, opts) => {
     const key = loginKey(username, password)
     if (loginGuard.key !== key) {
       loginGuard.key = key
@@ -1808,13 +2299,18 @@ export function apply(ctx, config) {
       throw new Error(`登录连续失败，${at} 之前暂停自动重试；如密码有误请重新输入`)
     }
     try {
-      await loginOnce(username, password)
+      await loginOnce(username, password, opts)
       loginGuard.failures = 0
       loginGuard.until = 0
     } catch (error) {
-      // A session the local store could not keep says nothing about the
-      // password either: the site accepted it.
-      if (!(error instanceof SiteError && error.status === 0) && !(error instanceof CredentialWriteError)) {
+      if (error instanceof LoginRateLimitError) {
+        const wait = error.waitMs > 0 ? error.waitMs : LOGIN_BACKOFF_BASE_MS
+        loginGuard.until = Date.now() + wait
+      } else if (
+        !(error instanceof SiteError && error.status === 0)
+        && !(error instanceof CredentialWriteError)
+        && !(error instanceof SliderRequiredError)
+      ) {
         loginGuard.failures++
         const delay = Math.min(LOGIN_BACKOFF_BASE_MS * 2 ** (loginGuard.failures - 1), LOGIN_BACKOFF_MAX_MS)
         loginGuard.until = Date.now() + delay
@@ -1828,19 +2324,75 @@ export function apply(ctx, config) {
     }
   }
 
-  const loginOnce = async (username, password) => {
-    const { res, body } = await apiJson('/api/user/login', {
+  const buildPasswordLoginPayload = async (username, password, encryptionEnabled) => {
+    if (!encryptionEnabled) return { username, password }
+    const { res, body } = await apiJson('/api/user/login/encryption-key')
+    if (!body?.success) {
+      throw new SiteError(body?.message ?? `获取登录加密公钥失败 (HTTP ${res.status})`, res.status)
+    }
+    const ek = body.data ?? {}
+    if (!ek.enabled || !isNonEmptyString(ek.kid) || !isNonEmptyString(ek.public_key)) {
+      return { username, password }
+    }
+    return {
+      username,
+      password_encrypted: encryptLoginPassword(password, ek.kid, ek.public_key),
+      encryption_key_id: ek.kid,
+    }
+  }
+
+  const loginOnce = async (username, password, { captchaToken } = {}) => {
+    let flags = siteStatusCache?.flags ?? DEFAULT_SITE_FLAGS
+    try {
+      flags = (await loadSiteStatus()).flags
+    } catch (error) {
+      if (!siteStatusCache && error instanceof SiteError && error.status === 0) throw error
+    }
+    let payload = await buildPasswordLoginPayload(username, password, flags.passwordLoginEncryptionEnabled)
+    let token = isNonEmptyString(captchaToken) ? captchaToken : takeReadyCaptchaToken('login')
+    if (!token && flags.localCaptchaEnabled && flags.localCaptchaLoginEnabled) {
+      const cap = await solveCaptchaOrRequestSlider('login')
+      if (cap.slider) {
+        state.pendingSlider = { scene: 'login', challenge: cap.slider, expiresAt: cap.slider.expiresAt }
+        throw new SliderRequiredError(cap.slider)
+      }
+      token = cap.token
+    }
+    const postLogin = (bodyObj, capToken) => apiJson('/api/user/login', {
       method: 'POST',
-      headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({ username, password }),
+      headers: {
+        'content-type': 'application/json',
+        ...(capToken ? { 'x-local-captcha-token': capToken } : {}),
+      },
+      body: JSON.stringify(bodyObj),
     })
+    let { res, body } = await postLogin(payload, token)
+    // Reactive fallback if the site enabled LocalCaptcha or RSA encryption
+    // after our status cache was fetched.
+    if (!body?.success && !token && body?.code === 'LOCAL_CAPTCHA_REQUIRED') {
+      const cap = await solveCaptchaOrRequestSlider('login')
+      if (cap.slider) {
+        state.pendingSlider = { scene: 'login', challenge: cap.slider, expiresAt: cap.slider.expiresAt }
+        throw new SliderRequiredError(cap.slider)
+      }
+      token = cap.token
+      ;({ res, body } = await postLogin(payload, token))
+    }
+    if (res.status === 429 || body?.code === 'LOGIN_RATE_LIMITED') {
+      const waitMs = retryAfterMs(res.headers.get('retry-after'))
+        ?? (Number(body?.retry_after) > 0 ? Number(body.retry_after) * 1000 : 0)
+      const base = body?.message || '登录尝试过于频繁，请稍后重试'
+      const msg = waitMs > 0
+        ? `${base}（请在 ${new Date(Date.now() + waitMs).toLocaleTimeString('zh-CN', { hour12: false })} 后再试）`
+        : base
+      throw new LoginRateLimitError(msg, waitMs)
+    }
     if (!body?.success) {
       throw new Error(body?.message ?? `login failed (HTTP ${res.status})`)
     }
     const data = body.data ?? {}
     if (data.require_verification) {
-      state.challenge = { flowToken: data.flow_token }
-      writeAuth({ state: '2fa', message: '该账号启用了两步验证，请输入 TOTP 验证码', user: username, groups: [] })
+      handleVerificationChallenge(data, username)
       return
     }
     await adoptBundle(data, res)
@@ -1853,10 +2405,145 @@ export function apply(ctx, config) {
       body: JSON.stringify({ flow_token: state.challenge.flowToken, method: '2fa', code }),
     })
     if (!body?.success) {
+      if (body?.code === 'AUTH_FLOW_INVALID') {
+        throw new Error('两步验证已过期，请重新登录')
+      }
       throw new Error(body?.message ?? `verification failed (HTTP ${res.status})`)
     }
     await adoptBundle(body.data ?? {}, res)
   }
+
+  // Send SMS verification code for login (GET /api/sms_verification?phone=...&purpose=login).
+  const sendSmsCode = async (rawPhone, { captchaToken } = {}) => {
+    const phone = normalizeMainlandPhone(rawPhone)
+    if (!phone) {
+      return { ok: false, code: 'INVALID_PHONE', message: '请输入有效的中国大陆 11 位手机号' }
+    }
+    const status = await loadSiteStatus(true).catch(() => null)
+    const flags = status?.flags ?? DEFAULT_SITE_FLAGS
+    if (status && !flags.smsVerification) {
+      return { ok: false, code: 'SMS_DISABLED', message: '主站当前未开启短信验证码登录' }
+    }
+    let token = isNonEmptyString(captchaToken) ? captchaToken : ''
+    if (!token && flags.localCaptchaEnabled) {
+      const cap = await solveCaptchaOrRequestSlider('sms_verification')
+      if (cap.slider) {
+        return { ok: false, code: 'SLIDER_REQUIRED', challenge: cap.slider, message: '请先完成滑块人机验证' }
+      }
+      token = cap.token
+    }
+    const path = `/api/sms_verification?phone=${encodeURIComponent(phone)}&purpose=login`
+    const callSms = (capToken) => apiJson(path, {
+      method: 'GET',
+      headers: capToken ? { 'x-local-captcha-token': capToken } : {},
+    })
+    let { res, body } = await callSms(token)
+    if (!body?.success && !token && body?.code === 'LOCAL_CAPTCHA_REQUIRED') {
+      const cap = await solveCaptchaOrRequestSlider('sms_verification')
+      if (cap.slider) {
+        return { ok: false, code: 'SLIDER_REQUIRED', challenge: cap.slider, message: '请先完成滑块人机验证' }
+      }
+      token = cap.token
+      ;({ res, body } = await callSms(token))
+    }
+    if (res.status === 429) {
+      const retryAfter = Number(body?.retry_after)
+        || Math.ceil((retryAfterMs(res.headers.get('retry-after')) ?? (flags.smsSendInterval * 1000)) / 1000)
+      return {
+        ok: false,
+        code: body?.code || 'SMS_RATE_LIMITED',
+        retryAfter,
+        message: body?.message || `发送过于频繁，请 ${retryAfter} 秒后重试`,
+      }
+    }
+    if (body?.code === 'ALIYUN_CAPTCHA_REQUIRED' || body?.code === 'ALIYUN_CAPTCHA_VERIFY_FAILED') {
+      return {
+        ok: false,
+        code: body.code,
+        message: '主站开启了第三方人机验证，插件暂不支持短信验证码自动过检，请改用密码登录',
+      }
+    }
+    if (!body?.success) {
+      return {
+        ok: false,
+        code: body?.code || 'SMS_SEND_FAILED',
+        message: body?.message || `发送短信验证码失败 (HTTP ${res.status})`,
+      }
+    }
+    return {
+      ok: true,
+      interval: flags.smsSendInterval || 60,
+      codeLength: flags.smsCodeLength || 6,
+      message: body?.message || '',
+    }
+  }
+
+  // Sign in via SMS verification code (POST /api/user/login/sms).
+  const loginBySms = (rawPhone, rawCode, { captchaToken } = {}) => enqueue(async () => {
+    const phone = normalizeMainlandPhone(rawPhone)
+    const code = String(rawCode ?? '').trim()
+    if (!phone) return { ok: false, code: 'INVALID_PHONE', message: '请输入有效的中国大陆 11 位手机号' }
+    if (!code) return { ok: false, code: 'INVALID_CODE', message: '请输入短信验证码' }
+    const status = await loadSiteStatus().catch(() => null)
+    const flags = status?.flags ?? DEFAULT_SITE_FLAGS
+    let token = isNonEmptyString(captchaToken) ? captchaToken : ''
+    if (!token && flags.localCaptchaEnabled && flags.localCaptchaLoginEnabled) {
+      const cap = await solveCaptchaOrRequestSlider('login_sms')
+      if (cap.slider) {
+        return { ok: false, code: 'SLIDER_REQUIRED', challenge: cap.slider, message: '请先完成滑块人机验证' }
+      }
+      token = cap.token
+    }
+    const callLogin = (capToken) => apiJson('/api/user/login/sms', {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        ...(capToken ? { 'x-local-captcha-token': capToken } : {}),
+      },
+      body: JSON.stringify({ phone, code }),
+    })
+    let { res, body } = await callLogin(token)
+    if (!body?.success && !token && body?.code === 'LOCAL_CAPTCHA_REQUIRED') {
+      const cap = await solveCaptchaOrRequestSlider('login_sms')
+      if (cap.slider) {
+        return { ok: false, code: 'SLIDER_REQUIRED', challenge: cap.slider, message: '请先完成滑块人机验证' }
+      }
+      token = cap.token
+      ;({ res, body } = await callLogin(token))
+    }
+    if (res.status === 429 || body?.code === 'LOGIN_RATE_LIMITED') {
+      const retryAfter = Number(body?.retry_after)
+        || Math.ceil((retryAfterMs(res.headers.get('retry-after')) ?? 60_000) / 1000)
+      return {
+        ok: false,
+        code: body?.code || 'LOGIN_RATE_LIMITED',
+        retryAfter,
+        message: body?.message || '尝试次数过多，请稍后重试',
+      }
+    }
+    if (!body?.success) {
+      return {
+        ok: false,
+        code: body?.code || 'SMS_LOGIN_FAILED',
+        message: body?.message || `短信登录失败 (HTTP ${res.status})`,
+      }
+    }
+    const data = body.data ?? {}
+    if (data.require_verification) {
+      try {
+        handleVerificationChallenge(data, phone)
+      } catch (error) {
+        return { ok: false, code: 'VERIFICATION_UNSUPPORTED', message: String(error?.message ?? error) }
+      }
+      await persistUsername(phone)
+      return { ok: true, requireVerification: true, user: phone }
+    }
+    await adoptBundle(data, res)
+    const effectiveUser = state.user || phone
+    await persistUsername(effectiveUser)
+    await applyGroups(effectiveUser, true)
+    return { ok: true, requireVerification: false, user: effectiveUser }
+  })
 
   const refreshSession = async (refreshToken) => {
     const { res, body } = await apiJson('/api/user/auth/refresh', {
@@ -1909,6 +2596,9 @@ export function apply(ctx, config) {
     const items = Array.isArray(body.data) ? body.data : []
     const meta = new Map()
     const byGroup = new Map()
+    const nonChatModels = new Set()
+    const chatModels = new Set()
+    const modelRank = buildModelRank(body.model_order)
     const attach = (group, id) => {
       let set = byGroup.get(group)
       if (!set) byGroup.set(group, (set = new Set()))
@@ -1917,6 +2607,11 @@ export function apply(ctx, config) {
     for (const item of items) {
       const id = item?.model_name
       if (typeof id !== 'string' || id.length === 0) continue
+      if (!isChatPricingItem(item)) {
+        nonChatModels.add(id)
+        continue
+      }
+      chatModels.add(id)
       if (typeof item.description === 'string' && item.description.length > 0) {
         meta.set(id, item.description)
       }
@@ -1934,25 +2629,7 @@ export function apply(ctx, config) {
         for (const id of byGroup.get(pool) ?? []) attach('auto', id)
       }
     }
-    return { byGroup, meta, total: items.length }
-  }
-
-  // Site amount display settings (quota unit, currency, rate). Cached per fiber
-  // once fetched; a failed fetch falls back to defaults without caching.
-  let displayConfig
-  const loadDisplay = async () => {
-    if (displayConfig) return displayConfig
-    const { body } = await apiJson('/api/status')
-    if (!body?.success) return DEFAULT_DISPLAY
-    const d = body.data ?? {}
-    displayConfig = {
-      perUnit: Number(d.quota_per_unit) || DEFAULT_DISPLAY.perUnit,
-      type: d.quota_display_type || (d.display_in_currency === false ? 'TOKENS' : 'USD'),
-      usdRate: Number(d.usd_exchange_rate) || 1,
-      symbol: d.custom_currency_symbol || '¤',
-      customRate: Number(d.custom_currency_exchange_rate) || 1,
-    }
-    return displayConfig
+    return { byGroup, meta, nonChatModels, modelRank, total: chatModels.size }
   }
 
   const fetchProfile = async () => {
@@ -2021,20 +2698,71 @@ export function apply(ctx, config) {
         throw new SiteError(body?.message ?? `group list failed (HTTP ${res.status})`, res.status)
       }
       const routes = new Map()
-      for (const [key, info] of Object.entries(body.data ?? {})) {
-        const base = info?.is_room ? (info.room_name || key) : key
+      const groupMeta = new Map()
+      for (const [groupKey, info] of Object.entries(body.data ?? {})) {
+        const base = info?.is_room ? (info.room_name || groupKey) : groupKey
         // The billing ratio rides the provider display name (`名称 ×0.5`) so
         // every picker shows it; the client splits it back out for styling.
         const ratio = formatRatio(info?.ratio)
         const label = ratio ? `${base} ${RATIO_MARK}${ratio}` : base
+        const routeId = `${ROUTE_PREFIX}${groupKey}`
         // Account rooms serve a provider-registry model set narrowed by an
         // AllowedModels whitelist — the one surface pricing does not reflect.
-        routes.set(`${ROUTE_PREFIX}${key}`, {
-          group: key,
+        routes.set(routeId, {
+          group: groupKey,
           name: label,
           account: info?.is_room === true && info?.kind === 'account',
         })
+        const rec = isRecord(info?.recommendation) ? info.recommendation : null
+        const svc = isRecord(info?.service) ? info.service : null
+        const rat = isRecord(info?.rating) ? info.rating : null
+        const sup = isRecord(info?.account_supply) ? info.account_supply : null
+        groupMeta.set(routeId, {
+          id: routeId,
+          key: groupKey,
+          name: base,
+          ratio,
+          rawRatio: typeof info?.ratio === 'number' && Number.isFinite(info.ratio) ? info.ratio : null,
+          isRoom: info?.is_room === true,
+          roomId: Number(info?.room_id) || 0,
+          kind: String(info?.kind ?? ''),
+          scope: String(info?.scope ?? ''),
+          provider: String(info?.provider ?? ''),
+          description: String(info?.description || info?.desc || ''),
+          platforms: Array.isArray(info?.platforms) ? info.platforms.filter((p) => Number.isSafeInteger(p)) : [],
+          isFavorited: info?.is_favorited === true,
+          accessRestriction: String(info?.access_restriction ?? ''),
+          nextOpenAt: Number(info?.next_open_at) || 0,
+          anomalyFlags: Array.isArray(info?.anomaly_flags) ? info.anomaly_flags.filter((f) => typeof f === 'string') : [],
+          rating: rat ? {
+            avg: Number(rat.avg_rating) || 0,
+            count: Number(rat.review_count) || 0,
+          } : null,
+          service: svc ? {
+            status: String(svc.status ?? ''),
+            availability24h: Number(svc.availability_24h) || 0,
+            avgLatencyMs: Number(svc.avg_latency_ms) || 0,
+            probes24h: Number(svc.probes_24h) || 0,
+          } : null,
+          accountSupply: sup ? {
+            available: Number(sup.available) || 0,
+            total: Number(sup.total) || 0,
+          } : null,
+          recommendation: rec ? {
+            rank: Number(rec.rank) || 0,
+            eligible: rec.eligible === true,
+            pool: String(rec.pool ?? ''),
+            qualityLowerBound: Number(rec.quality_lower_bound) || 0,
+            labels: Array.isArray(rec.labels) ? rec.labels.filter((l) => typeof l === 'string') : [],
+            status: String(rec.status ?? ''),
+            reason: String(rec.reason ?? ''),
+            availability: typeof rec.availability === 'number' ? rec.availability : null,
+            latencyMs: typeof rec.latency_ms === 'number' ? rec.latency_ms : null,
+            cacheHitRate: typeof rec.cache_hit_rate === 'number' ? rec.cache_hit_rate : null,
+          } : null,
+        })
       }
+      state.groupMeta = groupMeta
       applyRoutes(routes)
       state.catalog = await fetchCatalog().catch(() => null)
       state.catalogFailedAt = state.catalog ? 0 : Date.now()
@@ -2076,6 +2804,11 @@ export function apply(ctx, config) {
     state.catalogFailedAt = 0
     state.groupModels = new Map()
     state.groupFailures = new Map()
+    state.groupMeta = new Map()
+    state.priceChanges = { groupRatio: [], modelPrice: [], updatedAt: 0, error: '' }
+    state.pendingChallenges.clear()
+    state.pendingSlider = null
+    state.readyCaptchaTokens.clear()
     state.profile = { ...EMPTY_PROFILE }
     state.profileTriedAt = 0
     applyRoutes(new Map())
@@ -2141,6 +2874,7 @@ export function apply(ctx, config) {
     // above, and the pass goes on as usual.
     if (cancelChallenge && state.challenge) {
       state.challenge = null
+      state.pendingSlider = null
       await unsetCred(REFS.otp)
       await unsetCred(REFS.password)
       writeAuth({ state: 'none', message: '', user: '', groups: [] })
@@ -2148,9 +2882,10 @@ export function apply(ctx, config) {
     }
 
     if (state.challenge) {
+      const challengeUser = state.challenge.user || username
       if (!otp) {
         if (auth.state !== '2fa') {
-          writeAuth({ state: '2fa', message: '该账号启用了两步验证，请输入 TOTP 验证码', user: username, groups: [] })
+          writeAuth({ state: '2fa', message: '该账号启用了两步验证，请输入 TOTP 验证码', user: challengeUser, groups: [] })
         }
         return
       }
@@ -2159,11 +2894,11 @@ export function apply(ctx, config) {
       } catch (error) {
         await unsetCred(REFS.otp)
         state.challenge = null
-        writeAuth({ state: 'error', message: String(error?.message ?? error), user: username, groups: [] })
+        writeAuth({ state: 'error', message: String(error?.message ?? error), user: challengeUser, groups: [] })
         return
       }
       await unsetCred(REFS.otp)
-      await applyGroups(username)
+      await applyGroups(state.user || challengeUser)
       return
     }
 
@@ -2342,12 +3077,18 @@ export function apply(ctx, config) {
       }
       ids = await pending
     }
-    return ids.map((id) => ({
+    const catalog = state.catalog
+    const filtered = catalog?.nonChatModels?.size
+      ? ids.filter((id) => !catalog.nonChatModels.has(id))
+      : ids
+    const ordered = sortModelIds(filtered, catalog?.modelRank)
+    return ordered.map((id) => ({
       provider,
       id,
       name: id,
       inputModalities: ['text', 'image'],
       reasoning: { efforts: REASONING_EFFORTS.map((effort) => ({ ...effort })) },
+      ...(catalog?.meta?.has(id) ? { description: catalog.meta.get(id) } : {}),
     }))
   }
 
@@ -2367,7 +3108,7 @@ export function apply(ctx, config) {
     }
     const catalog = state.catalog
     if (catalog) {
-      return [...(catalog.byGroup.get(group) ?? [])].map((id) => ({
+      return sortModelIds(catalog.byGroup.get(group) ?? [], catalog.modelRank).map((id) => ({
         provider,
         id,
         name: id,
@@ -2378,6 +3119,199 @@ export function apply(ctx, config) {
     }
     if (state.routes.size > FALLBACK_MAX_GROUPS) return []
     return groupModels(group, provider)
+  }
+
+  // ---- pending price-change confirmation & favorites ----------------------
+  const normGroupRatioChange = (item) => ({
+    group: String(item?.group ?? ''),
+    displayName: String(item?.display_name || item?.group || ''),
+    prevRatio: Number(item?.prev_ratio) || 0,
+    currentRatio: Number(item?.current_ratio) || 0,
+  })
+  const normModelPriceChange = (item) => ({
+    channelId: Number(item?.channel_id) || 0,
+    group: String(item?.group ?? ''),
+    displayName: String(item?.display_name || item?.group || ''),
+    model: String(item?.model ?? ''),
+    tierKey: String(item?.tier_key ?? ''),
+    tierLabels: isRecord(item?.tier_labels) ? item.tier_labels : null,
+    prevPrice: Number(item?.prev_price) || 0,
+    prevPriceUnit: String(item?.prev_price_unit ?? ''),
+    currentPrice: Number(item?.current_price) || 0,
+    currentPriceUnit: String(item?.current_price_unit ?? ''),
+    unitLabels: isRecord(item?.unit_labels) ? item.unit_labels : null,
+    fromPlatformDefault: item?.from_platform_default === true,
+  })
+
+  const fetchPriceChanges = async (force = false) => {
+    const now = Date.now()
+    if (!force && state.priceChanges.updatedAt > 0 && now - state.priceChanges.updatedAt < PRICE_CHANGES_TTL_MS) {
+      return state.priceChanges
+    }
+    if (!state.accessToken) {
+      const refresh = await resolveCred(REFS.refresh)
+      if (!refresh) return state.priceChanges
+    }
+    let token
+    try {
+      token = await ensureAccess()
+    } catch (error) {
+      state.priceChanges = { ...state.priceChanges, error: String(error?.message ?? error) }
+      return state.priceChanges
+    }
+    const headers = { authorization: `Bearer ${token}` }
+    const [ratioRes, modelRes] = await Promise.all([
+      apiJson('/api/user/self/group-ratio-changes', { headers }).catch((err) => ({ error: err })),
+      apiJson('/api/user/self/model-price-changes', { headers }).catch((err) => ({ error: err })),
+    ])
+    const errors = []
+    let groupRatio = state.priceChanges.groupRatio
+    if (ratioRes.error) {
+      errors.push(String(ratioRes.error?.message ?? ratioRes.error))
+    } else if (ratioRes.body?.success) {
+      const list = Array.isArray(ratioRes.body.data?.items) ? ratioRes.body.data.items : []
+      groupRatio = list.map(normGroupRatioChange).filter((x) => x.group !== '')
+    } else if (ratioRes.res?.status && ratioRes.res.status !== 404) {
+      errors.push(ratioRes.body?.message || `HTTP ${ratioRes.res.status}`)
+    }
+    let modelPrice = state.priceChanges.modelPrice
+    if (modelRes.error) {
+      errors.push(String(modelRes.error?.message ?? modelRes.error))
+    } else if (modelRes.body?.success) {
+      const list = Array.isArray(modelRes.body.data?.items) ? modelRes.body.data.items : []
+      modelPrice = list.map(normModelPriceChange).filter((x) => x.group !== '' && x.model !== '')
+    } else if (modelRes.res?.status && modelRes.res.status !== 404) {
+      errors.push(modelRes.body?.message || `HTTP ${modelRes.res.status}`)
+    }
+    state.priceChanges = {
+      groupRatio,
+      modelPrice,
+      updatedAt: Date.now(),
+      error: errors.join('；'),
+    }
+    return state.priceChanges
+  }
+
+  const ackGroupRatioChange = async (group, ratio) => {
+    const cleanGroup = String(group ?? '').trim()
+    const numRatio = Number(ratio)
+    if (!cleanGroup || !Number.isFinite(numRatio) || numRatio < 0) {
+      return { ok: false, code: 'INVALID_PARAMS', message: '参数无效' }
+    }
+    const token = await ensureAccess()
+    const { res, body } = await apiJson('/api/user/self/group-ratio-changes/ack', {
+      method: 'POST',
+      headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json' },
+      body: JSON.stringify({ group: cleanGroup, ratio: numRatio }),
+    })
+    if (!body?.success) {
+      const stale = body?.code === 'GROUP_RATIO_CHANGE_STALE'
+      if (stale) await fetchPriceChanges(true).catch(() => {})
+      return {
+        ok: false,
+        code: body?.code || 'ACK_FAILED',
+        stale,
+        message: body?.message || `确认分组倍率失败 (HTTP ${res.status})`,
+        priceChanges: state.priceChanges,
+      }
+    }
+    state.priceChanges = {
+      ...state.priceChanges,
+      groupRatio: state.priceChanges.groupRatio.filter((x) => x.group !== cleanGroup),
+      updatedAt: Date.now(),
+      error: '',
+    }
+    return { ok: true, priceChanges: state.priceChanges }
+  }
+
+  const ackModelPriceChange = async (item) => {
+    const cleanGroup = String(item?.group ?? '').trim()
+    const cleanModel = String(item?.model ?? '').trim()
+    const numPrice = Number(item?.price)
+    if (!cleanGroup || !cleanModel || !Number.isFinite(numPrice) || numPrice < 0) {
+      return { ok: false, code: 'INVALID_PARAMS', message: '参数无效' }
+    }
+    const token = await ensureAccess()
+    const payload = {
+      group: cleanGroup,
+      model: cleanModel,
+      price: numPrice,
+      ...(Number(item?.channelId) > 0 ? { channel_id: Number(item.channelId) } : {}),
+      ...(isNonEmptyString(item?.tierKey) ? { tier_key: item.tierKey } : {}),
+      ...(isNonEmptyString(item?.priceUnit) ? { price_unit: item.priceUnit } : {}),
+    }
+    const { res, body } = await apiJson('/api/user/self/model-price-changes/ack', {
+      method: 'POST',
+      headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json' },
+      body: JSON.stringify(payload),
+    })
+    if (!body?.success) {
+      const stale = body?.code === 'MODEL_PRICE_CHANGE_STALE'
+      if (stale) await fetchPriceChanges(true).catch(() => {})
+      return {
+        ok: false,
+        code: body?.code || 'ACK_FAILED',
+        stale,
+        message: body?.message || `确认模型改价失败 (HTTP ${res.status})`,
+        priceChanges: state.priceChanges,
+      }
+    }
+    const matchSame = (x) => x.group === cleanGroup && x.model === cleanModel
+      && x.tierKey === String(item?.tierKey ?? '') && x.channelId === (Number(item?.channelId) || 0)
+    state.priceChanges = {
+      ...state.priceChanges,
+      modelPrice: state.priceChanges.modelPrice.filter((x) => !matchSame(x)),
+      updatedAt: Date.now(),
+      error: '',
+    }
+    return { ok: true, priceChanges: state.priceChanges }
+  }
+
+  const ackAllPriceChanges = async () => {
+    await fetchPriceChanges(false)
+    const failures = []
+    for (const item of [...state.priceChanges.groupRatio]) {
+      const out = await ackGroupRatioChange(item.group, item.currentRatio)
+      if (!out.ok) failures.push(out.message)
+    }
+    for (const item of [...state.priceChanges.modelPrice]) {
+      const out = await ackModelPriceChange({
+        group: item.group,
+        channelId: item.channelId,
+        model: item.model,
+        tierKey: item.tierKey,
+        price: item.currentPrice,
+        priceUnit: item.currentPriceUnit,
+      })
+      if (!out.ok) failures.push(out.message)
+    }
+    await fetchPriceChanges(true).catch(() => {})
+    return failures.length === 0
+      ? { ok: true, priceChanges: state.priceChanges }
+      : { ok: false, code: 'PARTIAL_ACK_FAILED', message: failures[0], priceChanges: state.priceChanges }
+  }
+
+  const toggleFavorite = async (groupKey, favorite) => {
+    const cleanGroup = String(groupKey ?? '').trim()
+    if (!cleanGroup) return { ok: false, code: 'INVALID_PARAMS', message: '分组标识不能为空' }
+    const want = favorite === true
+    const token = await ensureAccess()
+    const path = `/api/room/listings/${encodeURIComponent(cleanGroup)}/favorite`
+    const { res, body } = await apiJson(path, {
+      method: want ? 'PUT' : 'DELETE',
+      headers: {
+        authorization: `Bearer ${token}`,
+        ...(want ? { 'content-type': 'application/json' } : {}),
+      },
+      ...(want ? { body: '{}' } : {}),
+    })
+    if (!body?.success) {
+      return { ok: false, code: body?.code || 'FAVORITE_FAILED', message: body?.message || `收藏操作失败 (HTTP ${res.status})` }
+    }
+    const routeId = `${ROUTE_PREFIX}${cleanGroup}`
+    const meta = state.groupMeta.get(routeId)
+    if (meta) meta.isFavorited = want
+    return { ok: true, group: cleanGroup, isFavorited: want }
   }
 
   // Request images come from the durable attachment service the same way the
@@ -2436,6 +3370,202 @@ export function apply(ctx, config) {
       state.accessToken = ''
       state.accessExpiresAt = 0
     }),
+    onPriceConfirmationRequired: () => {
+      state.priceChanges = { ...state.priceChanges, updatedAt: 0 }
+    },
+  })
+
+  // Optional local HTTP bridge for the browser half (rich group metadata,
+  // pending price-change confirmation, favorite toggles, SMS login, and
+  // user-driven slider captcha). Never exposes secrets; headless/CLI profiles
+  // without webServer simply skip mounting it.
+  const sendBridgeJson = (res, status, payload) => {
+    if (res.headersSent) return
+    const text = JSON.stringify(payload)
+    res.writeHead(status, {
+      'content-type': 'application/json; charset=utf-8',
+      'cache-control': 'no-store',
+      'content-length': Buffer.byteLength(text),
+    })
+    res.end(text)
+  }
+  const sameOriginRequest = (req) => {
+    const origin = req.headers?.origin
+    if (!origin) return true
+    const host = req.headers?.host
+    if (!host) return false
+    try {
+      return new URL(String(origin)).host.toLowerCase() === String(host).toLowerCase()
+    } catch {
+      return false
+    }
+  }
+  const readBridgeJsonBody = (req) => new Promise((resolve, reject) => {
+    const chunks = []
+    let bytes = 0
+    req.on('data', (chunk) => {
+      bytes += chunk.length
+      if (bytes > BRIDGE_MAX_BODY_BYTES) {
+        reject(new Error('请求体过大'))
+        req.destroy?.()
+        return
+      }
+      chunks.push(chunk)
+    })
+    req.on('end', () => {
+      try {
+        const raw = Buffer.concat(chunks).toString('utf8').replace(/^\uFEFF/, '').trim()
+        resolve(raw ? JSON.parse(raw) : {})
+      } catch {
+        reject(new Error('请求体不是合法 JSON'))
+      }
+    })
+    req.on('error', reject)
+  })
+
+  const handleBridgeMeta = async (req, res) => {
+    if (req.method !== 'GET') {
+      res.setHeader('allow', 'GET')
+      sendBridgeJson(res, 405, { ok: false, message: 'Method Not Allowed' })
+      return
+    }
+    if (!sameOriginRequest(req)) {
+      sendBridgeJson(res, 403, { ok: false, message: 'Forbidden' })
+      return
+    }
+    try {
+      const url = new URL(req.url || BRIDGE_META_PATH, 'http://127.0.0.1')
+      const refreshPrices = url.searchParams.get('refreshPrices') === '1'
+      const refreshSite = url.searchParams.get('refreshSite') === '1'
+      const status = await loadSiteStatus(refreshSite).catch(() => null)
+      const signedIn = state.accessToken !== '' || Boolean(await resolveCred(REFS.refresh))
+      if (signedIn && (refreshPrices || state.priceChanges.updatedAt === 0 || Date.now() - state.priceChanges.updatedAt >= PRICE_CHANGES_TTL_MS)) {
+        await fetchPriceChanges(refreshPrices).catch(() => {})
+      }
+      pruneChallenges()
+      const groups = Object.fromEntries(state.groupMeta.entries())
+      sendBridgeJson(res, 200, {
+        ok: true,
+        data: {
+          authState: sectionOf().auth?.state || 'none',
+          site: status?.flags ?? DEFAULT_SITE_FLAGS,
+          groups,
+          priceChanges: state.priceChanges,
+          pendingSlider: state.pendingSlider?.challenge ?? null,
+        },
+      })
+    } catch (error) {
+      sendBridgeJson(res, 500, { ok: false, message: String(error?.message ?? error) })
+    }
+  }
+
+  const handleBridgeAction = async (req, res) => {
+    if (req.method !== 'POST') {
+      res.setHeader('allow', 'POST')
+      sendBridgeJson(res, 405, { ok: false, message: 'Method Not Allowed' })
+      return
+    }
+    if (!sameOriginRequest(req)) {
+      sendBridgeJson(res, 403, { ok: false, message: 'Forbidden' })
+      return
+    }
+    const contentType = String(req.headers?.['content-type'] ?? '').split(';', 1)[0].trim().toLowerCase()
+    if (contentType !== 'application/json') {
+      sendBridgeJson(res, 415, { ok: false, message: 'Content-Type must be application/json' })
+      return
+    }
+    if (String(req.headers?.[BRIDGE_HEADER] ?? '').trim().toLowerCase() !== BRIDGE_HEADER_VALUE) {
+      sendBridgeJson(res, 403, { ok: false, message: 'Missing required header' })
+      return
+    }
+    let body
+    try {
+      body = await readBridgeJsonBody(req)
+    } catch (error) {
+      sendBridgeJson(res, 400, { ok: false, message: String(error?.message ?? error) })
+      return
+    }
+    try {
+      switch (body?.action) {
+        case 'sms-send': {
+          const result = await sendSmsCode(body.phone, { captchaToken: body.captchaToken })
+          sendBridgeJson(res, 200, result)
+          return
+        }
+        case 'sms-login': {
+          const result = await loginBySms(body.phone, body.code, { captchaToken: body.captchaToken })
+          sendBridgeJson(res, 200, result)
+          return
+        }
+        case 'captcha-verify': {
+          const verified = await verifySliderChallenge({
+            challengeId: body.challengeId,
+            sliderX: body.sliderX,
+            track: body.track,
+          })
+          sendBridgeJson(res, 200, { ok: true, ...verified })
+          return
+        }
+        case 'captcha-refresh': {
+          const scene = String(body.scene ?? 'login')
+          if (scene !== 'login' && scene !== 'login_sms' && scene !== 'sms_verification') {
+            sendBridgeJson(res, 400, { ok: false, message: '无效的验证场景' })
+            return
+          }
+          const cap = await solveCaptchaOrRequestSlider(scene)
+          if (cap.slider) {
+            if (scene === 'login') {
+              state.pendingSlider = { scene: 'login', challenge: cap.slider, expiresAt: cap.slider.expiresAt }
+            }
+            sendBridgeJson(res, 200, { ok: true, mode: 'slider', challenge: cap.slider })
+            return
+          }
+          if (scene === 'login' && cap.token) {
+            state.readyCaptchaTokens.set('login', { token: cap.token, expiresAt: Date.now() + 120_000 })
+            state.pendingSlider = null
+          }
+          sendBridgeJson(res, 200, { ok: true, mode: 'pow', token: cap.token })
+          return
+        }
+        case 'refresh-prices': {
+          const priceChanges = await fetchPriceChanges(true)
+          sendBridgeJson(res, 200, { ok: true, priceChanges })
+          return
+        }
+        case 'ack-group-ratio': {
+          sendBridgeJson(res, 200, await ackGroupRatioChange(body.group, body.ratio))
+          return
+        }
+        case 'ack-model-price': {
+          sendBridgeJson(res, 200, await ackModelPriceChange(body))
+          return
+        }
+        case 'ack-all-prices': {
+          sendBridgeJson(res, 200, await ackAllPriceChanges())
+          return
+        }
+        case 'toggle-favorite': {
+          sendBridgeJson(res, 200, await toggleFavorite(body.group, body.favorite))
+          return
+        }
+        default:
+          sendBridgeJson(res, 400, { ok: false, message: '未知操作' })
+      }
+    } catch (error) {
+      sendBridgeJson(res, 200, { ok: false, code: 'ACTION_FAILED', message: String(error?.message ?? error) })
+    }
+  }
+
+  ctx.inject(['webServer'], (wctx) => {
+    if (typeof wctx.webServer?.register !== 'function') return
+    wctx.effect(
+      () => wctx.webServer.register({ kind: 'exact', path: BRIDGE_META_PATH, handler: handleBridgeMeta }),
+      'pixel-api: bridge meta',
+    )
+    wctx.effect(
+      () => wctx.webServer.register({ kind: 'exact', path: BRIDGE_ACTION_PATH, handler: handleBridgeAction }),
+      'pixel-api: bridge action',
+    )
   })
 
   // Suppress the auto-generated form — the settings.section slot renders its own UI.

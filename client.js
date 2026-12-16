@@ -37,6 +37,10 @@ window.__ModuleLoader__.load({
       refresh: 'PIXEL_API_REFRESH',
       otp: 'PIXEL_API_2FA',
     }
+    const BRIDGE_META = '/__pixel_api/meta'
+    const BRIDGE_ACTION = '/__pixel_api/action'
+    const BRIDGE_HEADER = 'x-requested-with'
+    const BRIDGE_HEADER_VALUE = 'pixel-api'
     // A sign-in still running after this long gets a "still waiting" line.
     const SLOW_SIGN_IN_MS = 12000
     // Refresh / retry spinners stop on the next auth status or after this.
@@ -154,6 +158,62 @@ window.__ModuleLoader__.load({
       'picker.writerHeld': '当前会话已被其他 DSH 实例占用，请退出其他实例后重试',
       'picker.switchFailed': '切换失败：{reason}',
       'picker.unknownError': '未知错误',
+      'picker.filter.all': '全部',
+      'picker.filter.fav': '收藏',
+      'picker.filter.rec': '推荐',
+      'picker.sort.default': '默认排序',
+      'picker.sort.rec': '按推荐',
+      'picker.sort.ratio': '按倍率',
+      'picker.badge.rec': '推荐',
+      'picker.badge.alert': '异常',
+      'picker.badge.closed': '暂未开放',
+      'picker.fav.add': '收藏分组',
+      'picker.fav.remove': '取消收藏',
+      'picker.closed.next': '下次开放 {time}',
+      'picker.closed.banner': '该分组暂未开放，下次开放时间：{time}',
+      'picker.closed.bannerNoTime': '该分组暂未开放',
+      'picker.anomaly.banner': '近期异常提示：{flags}',
+      'picker.anomaly.prompt_injection': '提示词注入',
+      'picker.anomaly.cache_billing_anomaly': '缓存计费异常',
+      'picker.anomaly.usage_inflation': '用量虚报',
+      'picker.anomaly.model_mismatch': '模型不符',
+      'picker.anomaly.param_tampering': '参数篡改',
+      'picker.anomaly.stream_truncation': '流式截断',
+      'picker.anomaly.empty_response': '空回复偏多',
+      'picker.anomaly.cache_ineffective': '缓存未生效',
+      'picker.label.sustained_stability': '持续稳定',
+      'picker.label.fast_response': '响应快',
+      'picker.label.repeat_usage': '复购高',
+      'picker.metric.rating': '★{avg} ({count})',
+      'picker.metric.avail': '可用 {pct}%',
+      'picker.metric.latency': '{ms}ms',
+      'picker.metric.cache': '缓存 {pct}%',
+      'login.tab.password': '密码登录',
+      'login.tab.sms': '短信登录',
+      'field.phone': '手机号（中国大陆）',
+      'field.phone.placeholder': '请输入 11 位手机号',
+      'field.smsCode': '短信验证码',
+      'field.smsCode.placeholder': '请输入验证码',
+      'action.sendSms': '发送验证码',
+      'action.sendingSms': '发送中…',
+      'action.resendSms': '{sec}s 后重发',
+      'err.phone': '请输入有效的中国大陆 11 位手机号',
+      'err.smsCode': '请输入短信验证码',
+      'sms.sent': '验证码已发送，请注意查收',
+      'hint.smsSession': '短信登录成功后仅在本机保留主站签发的登录会话（约 30 天，自动续期）。',
+      'captcha.title': '请拖动滑块完成人机验证',
+      'captcha.hint': '向右拖动滑块拼合缺口',
+      'captcha.refresh': '刷新拼图',
+      'captcha.verifying': '验证中…',
+      'captcha.verified': '人机验证已通过，请重新点击登录',
+      'price.title': '价格变动待确认（{count}）',
+      'price.desc': '以下分组倍率或模型价格已上调，确认后即可继续发起对话',
+      'price.confirm': '确认',
+      'price.confirming': '确认中…',
+      'price.confirmAll': '全部确认',
+      'price.ratioChange': '倍率 ×{prev} → ×{curr}',
+      'price.modelChange': '{prev} → {curr}',
+      'price.fromDefault': '原为平台默认价',
     }
 
     const en = {
@@ -257,6 +317,62 @@ window.__ModuleLoader__.load({
       'picker.writerHeld': 'Another DSH instance is using this session; quit it and try again',
       'picker.switchFailed': 'Switching failed: {reason}',
       'picker.unknownError': 'unknown error',
+      'picker.filter.all': 'All',
+      'picker.filter.fav': 'Favorites',
+      'picker.filter.rec': 'Recommended',
+      'picker.sort.default': 'Default',
+      'picker.sort.rec': 'Top',
+      'picker.sort.ratio': 'Ratio',
+      'picker.badge.rec': 'Rec',
+      'picker.badge.alert': 'Alert',
+      'picker.badge.closed': 'Closed',
+      'picker.fav.add': 'Add favorite',
+      'picker.fav.remove': 'Remove favorite',
+      'picker.closed.next': 'Opens {time}',
+      'picker.closed.banner': 'This group is temporarily closed. Opens at {time}.',
+      'picker.closed.bannerNoTime': 'This group is temporarily closed.',
+      'picker.anomaly.banner': 'Recent anomalies: {flags}',
+      'picker.anomaly.prompt_injection': 'Prompt injection',
+      'picker.anomaly.cache_billing_anomaly': 'Cache billing anomaly',
+      'picker.anomaly.usage_inflation': 'Usage inflation',
+      'picker.anomaly.model_mismatch': 'Model mismatch',
+      'picker.anomaly.param_tampering': 'Parameter tampering',
+      'picker.anomaly.stream_truncation': 'Stream truncation',
+      'picker.anomaly.empty_response': 'Empty responses',
+      'picker.anomaly.cache_ineffective': 'Cache ineffective',
+      'picker.label.sustained_stability': 'Stable',
+      'picker.label.fast_response': 'Fast',
+      'picker.label.repeat_usage': 'Popular',
+      'picker.metric.rating': '★{avg} ({count})',
+      'picker.metric.avail': '{pct}% up',
+      'picker.metric.latency': '{ms}ms',
+      'picker.metric.cache': '{pct}% cache',
+      'login.tab.password': 'Password',
+      'login.tab.sms': 'SMS',
+      'field.phone': 'Mobile number (+86)',
+      'field.phone.placeholder': '11-digit China mobile number',
+      'field.smsCode': 'SMS code',
+      'field.smsCode.placeholder': 'Enter verification code',
+      'action.sendSms': 'Send code',
+      'action.sendingSms': 'Sending…',
+      'action.resendSms': 'Resend ({sec}s)',
+      'err.phone': 'Enter a valid 11-digit China mobile number',
+      'err.smsCode': 'Enter the SMS verification code',
+      'sms.sent': 'Verification code sent.',
+      'hint.smsSession': 'After SMS sign-in, only the site-issued session is kept on this machine (about 30 days, renewed automatically).',
+      'captcha.title': 'Drag the slider to complete verification',
+      'captcha.hint': 'Slide right to fit the puzzle piece',
+      'captcha.refresh': 'Refresh',
+      'captcha.verifying': 'Verifying…',
+      'captcha.verified': 'Verification passed. Click Sign in again.',
+      'price.title': 'Price changes to confirm ({count})',
+      'price.desc': 'These group ratios or model prices increased; confirm them to continue chatting.',
+      'price.confirm': 'Confirm',
+      'price.confirming': 'Confirming…',
+      'price.confirmAll': 'Confirm all',
+      'price.ratioChange': 'Ratio ×{prev} → ×{curr}',
+      'price.modelChange': '{prev} → {curr}',
+      'price.fromDefault': 'was platform default',
     }
 
     // Inline icons: 24-unit strokes in currentColor, hidden from assistive tech.
@@ -277,6 +393,110 @@ window.__ModuleLoader__.load({
       h('circle', { cx: 12, cy: 12, r: 9 }),
       h('line', { x1: 12, y1: 8, x2: 12, y2: 12.5 }),
       h('line', { x1: 12, y1: 16, x2: 12.01, y2: 16 }))
+    const StarIcon = (props) => h('svg', {
+      width: props.size || 12, height: props.size || 12, viewBox: '0 0 24 24',
+      fill: props.filled ? 'currentColor' : 'none', stroke: 'currentColor', strokeWidth: 2,
+      strokeLinecap: 'round', strokeLinejoin: 'round', 'aria-hidden': true,
+    }, h('polygon', { points: '12 2 15.09 8.26 22 9.27 17 14.14 18.18 21.02 12 17.77 5.82 21.02 7 14.14 2 9.27 8.91 8.26 12 2' }))
+
+    // Local host bridge client (mounted when DSH webServer is available).
+    // Fails silently to null when running in offline/vm tests or headless profiles.
+    async function bridgeGetMeta(query) {
+      if (typeof fetch !== 'function') return null
+      try {
+        const res = await fetch(BRIDGE_META + (query ? '?' + query : ''), {
+          method: 'GET',
+          cache: 'no-store',
+          credentials: 'same-origin',
+          headers: { accept: 'application/json' },
+        })
+        if (!res || !res.ok) return null
+        const body = await res.json().catch(() => null)
+        return body && body.ok === true && body.data ? body.data : null
+      } catch {
+        return null
+      }
+    }
+
+    async function bridgePostAction(payload) {
+      if (typeof fetch !== 'function') {
+        return { ok: false, message: 'local bridge unavailable' }
+      }
+      try {
+        const res = await fetch(BRIDGE_ACTION, {
+          method: 'POST',
+          cache: 'no-store',
+          credentials: 'same-origin',
+          headers: {
+            'content-type': 'application/json',
+            accept: 'application/json',
+            [BRIDGE_HEADER]: BRIDGE_HEADER_VALUE,
+          },
+          body: JSON.stringify(payload),
+        })
+        const body = await res.json().catch(() => null)
+        if (body && typeof body === 'object') return body
+        return { ok: false, message: 'HTTP ' + (res ? res.status : 0) }
+      } catch (error) {
+        return { ok: false, message: msg(error) }
+      }
+    }
+
+    function normalizePhoneInput(raw) {
+      let s = String(raw || '').replace(/[\s-]+/g, '')
+      if (s.startsWith('+')) s = s.slice(1)
+      if (s.length === 13 && s.startsWith('86')) s = s.slice(2)
+      return /^1[3-9]\d{9}$/.test(s) ? s : ''
+    }
+
+    const HIGH_RISK_ANOMALIES = new Set([
+      'prompt_injection',
+      'cache_billing_anomaly',
+      'usage_inflation',
+      'model_mismatch',
+      'param_tampering',
+    ])
+
+    function anomalyLabel(t, flag) {
+      switch (flag) {
+        case 'prompt_injection': return t('picker.anomaly.prompt_injection')
+        case 'cache_billing_anomaly': return t('picker.anomaly.cache_billing_anomaly')
+        case 'usage_inflation': return t('picker.anomaly.usage_inflation')
+        case 'model_mismatch': return t('picker.anomaly.model_mismatch')
+        case 'param_tampering': return t('picker.anomaly.param_tampering')
+        case 'stream_truncation': return t('picker.anomaly.stream_truncation')
+        case 'empty_response': return t('picker.anomaly.empty_response')
+        case 'cache_ineffective': return t('picker.anomaly.cache_ineffective')
+        default: return String(flag || '')
+      }
+    }
+
+    function recLabel(t, label) {
+      switch (label) {
+        case 'sustained_stability': return t('picker.label.sustained_stability')
+        case 'fast_response': return t('picker.label.fast_response')
+        case 'repeat_usage': return t('picker.label.repeat_usage')
+        default: return String(label || '')
+      }
+    }
+
+    function formatOpenTime(unixSec) {
+      const n = Number(unixSec) || 0
+      if (n <= 0) return ''
+      const ms = n > 1e12 ? n : n * 1000
+      const now = new Date()
+      const target = new Date(ms)
+      const sameDay = now.getFullYear() === target.getFullYear()
+        && now.getMonth() === target.getMonth()
+        && now.getDate() === target.getDate()
+      return formatTime(ms, !sameDay)
+    }
+
+    function formatPriceNumber(n) {
+      const num = Number(n)
+      if (!Number.isFinite(num)) return String(n)
+      return String(Number(num.toFixed(6)))
+    }
 
     function installStyles() {
       if (document.getElementById(STYLE_ID)) return () => {}
@@ -750,6 +970,111 @@ window.__ModuleLoader__.load({
         }
         .pxa-otp-actions { display: flex; align-items: center; gap: 16px; }
         .pxa-otp-actions .pxa-btn.block { width: 240px; }
+
+        .pxa-tabs {
+          display: inline-flex;
+          align-self: flex-start;
+          gap: 2px;
+          padding: 2px;
+          border-radius: var(--dsw-radius-md);
+          background: var(--dsw-alias-interactive-bg-hover, rgba(128,128,128,.08));
+        }
+        .pxa-tab {
+          height: 28px;
+          padding: 0 12px;
+          border: 0;
+          border-radius: var(--dsw-radius-sm);
+          background: transparent;
+          color: var(--dsw-alias-label-secondary);
+          font: inherit;
+          font-size: 12px;
+          line-height: 18px;
+          cursor: pointer;
+          transition: background-color var(--pxa-fast) var(--pxa-ease), color var(--pxa-fast) var(--pxa-ease);
+        }
+        .pxa-tab.active {
+          background: var(--dsw-alias-settings-card-fill, #fff);
+          color: var(--dsw-alias-label-primary);
+          font-weight: 500;
+          box-shadow: 0 1px 2px rgba(0,0,0,.08);
+        }
+        .pxa-sms-row { display: flex; gap: 8px; align-items: stretch; }
+        .pxa-sms-row .pxa-input { flex: 1; min-width: 0; }
+        .pxa-sms-row .pxa-btn { flex: none; height: 36px; }
+
+        .pxa-cap {
+          display: flex;
+          flex-direction: column;
+          gap: 8px;
+          padding: 10px 12px;
+          border-radius: var(--dsw-radius-md);
+          border: 0.5px solid var(--dsw-alias-border-l3);
+          background: var(--dsw-alias-bg-layer-2, rgba(128,128,128,.04));
+        }
+        .pxa-cap-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; font-size: 12px; }
+        .pxa-cap-actions { display: flex; gap: 8px; }
+        .pxa-cap-stage {
+          position: relative;
+          width: 100%;
+          max-width: 320px;
+          overflow: hidden;
+          border-radius: var(--dsw-radius-sm);
+          user-select: none;
+          touch-action: none;
+        }
+        .pxa-cap-bg { display: block; width: 100%; height: auto; pointer-events: none; }
+        .pxa-cap-piece { position: absolute; height: auto; pointer-events: none; filter: drop-shadow(0 1px 3px rgba(0,0,0,.4)); }
+        .pxa-cap-track {
+          position: relative;
+          max-width: 320px;
+          height: 34px;
+          border-radius: var(--dsw-radius-md);
+          border: 0.5px solid var(--dsw-alias-border-l3);
+          background: var(--dsw-alias-bg-layer-3);
+          display: flex;
+          align-items: center;
+          justify-content: center;
+          font-size: 12px;
+          color: var(--dsw-alias-label-tertiary);
+          user-select: none;
+          touch-action: none;
+        }
+        .pxa-cap-thumb {
+          position: absolute;
+          top: 2px;
+          bottom: 2px;
+          width: 36px;
+          border-radius: var(--dsw-radius-sm);
+          background: var(--dsw-alias-button-primary-fill);
+          color: var(--dsw-alias-label-primary-foreground);
+          display: flex;
+          align-items: center;
+          justify-content: center;
+          font-size: 14px;
+          cursor: grab;
+        }
+        .pxa-cap-thumb:active { cursor: grabbing; }
+
+        .pxa-price-card {
+          display: flex;
+          flex-direction: column;
+          gap: 10px;
+          border-color: color-mix(in srgb, var(--dsw-alias-state-warn-primary, #d97706) 45%, var(--dsw-alias-settings-card-stroke));
+        }
+        .pxa-price-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 12px; }
+        .pxa-price-title { display: flex; align-items: center; gap: 6px; font-size: 14px; font-weight: 500; color: var(--dsw-alias-state-warn-label, #b07000); }
+        .pxa-price-list { display: flex; flex-direction: column; }
+        .pxa-price-item {
+          display: flex;
+          align-items: center;
+          justify-content: space-between;
+          gap: 12px;
+          padding: 8px 0;
+          border-top: 0.5px solid var(--dsw-alias-border-l2);
+        }
+        .pxa-price-info { display: flex; flex-direction: column; min-width: 0; }
+        .pxa-price-name { font-size: 13px; font-weight: 500; overflow-wrap: anywhere; }
+        .pxa-price-delta { font-size: 12px; color: var(--dsw-alias-label-tertiary); font-variant-numeric: tabular-nums; }
 
         .pxa-spin { flex: none; animation: pxa-rotate 0.8s linear infinite; }
         .pxa-shake { animation: pxa-shake ${SHAKE_MS}ms var(--pxa-ease); }
@@ -1266,26 +1591,226 @@ window.__ModuleLoader__.load({
           }, t('action.logout')))
     }
 
-    // Login card: the password step, and the TOTP step of a 2FA challenge in
-    // the same frame. Progress comes from the parent (`signingIn`,
+    // User-driven interactive jigsaw slider for self-hosted LocalCaptcha when
+    // the site escalates from PoW to slider mode. Records real user pointer
+    // movements and submits them to the local host bridge for verification.
+    function SliderCaptchaBox(props) {
+      const { t, challenge, busy, error, onSubmit, onRefresh, onCancel } = props
+      const bgWidth = Number(challenge && challenge.bgWidth) || 320
+      const bgHeight = Number(challenge && challenge.bgHeight) || 160
+      const pieceSize = Number(challenge && challenge.pieceSize) || 60
+      const maxX = Math.max(20, bgWidth - pieceSize)
+      const [sliderX, setSliderX] = useState(0)
+      const [dragging, setDragging] = useState(false)
+      const trackRef = useRef(null)
+      const dragRef = useRef(null)
+
+      useEffect(() => {
+        setSliderX(0)
+        setDragging(false)
+        dragRef.current = null
+      }, [challenge && challenge.challengeId])
+
+      const clampX = (raw) => Math.max(0, Math.min(maxX, Math.round(raw)))
+      const xFromClient = (clientX, originClientX) => {
+        const rect = trackRef.current && typeof trackRef.current.getBoundingClientRect === 'function'
+          ? trackRef.current.getBoundingClientRect()
+          : null
+        const span = rect && rect.width > 40 ? rect.width - 36 : maxX
+        const ratio = span > 0 ? maxX / span : 1
+        return clampX((clientX - originClientX) * ratio)
+      }
+
+      const startDrag = (e) => {
+        if (busy) return
+        if (e.button !== undefined && e.button !== 0) return
+        e.preventDefault()
+        const now = Date.now()
+        dragRef.current = {
+          startClientX: e.clientX || 0,
+          startClientY: e.clientY || 0,
+          startTime: now,
+          points: [{ x: 0, y: 0, t: 0 }],
+          lastX: 0,
+        }
+        setSliderX(0)
+        setDragging(true)
+        if (e.currentTarget && typeof e.currentTarget.setPointerCapture === 'function' && e.pointerId !== undefined) {
+          try { e.currentTarget.setPointerCapture(e.pointerId) } catch {}
+        }
+      }
+      const moveDrag = (e) => {
+        const drag = dragRef.current
+        if (!drag) return
+        const x = xFromClient(e.clientX || 0, drag.startClientX)
+        const y = Math.round((e.clientY || 0) - drag.startClientY)
+        const elapsed = Math.max(0, Date.now() - drag.startTime)
+        drag.lastX = x
+        if (drag.points.length < 1000) drag.points.push({ x, y, t: elapsed })
+        setSliderX(x)
+      }
+      const endDrag = () => {
+        const drag = dragRef.current
+        if (!drag) return
+        dragRef.current = null
+        setDragging(false)
+        if (drag.lastX < 10) {
+          setSliderX(0)
+          return
+        }
+        void onSubmit(challenge.challengeId, drag.lastX, drag.points)
+      }
+
+      const pctLeft = (sliderX / bgWidth) * 100
+      const pctTop = ((Number(challenge.pieceY) || 0) / bgHeight) * 100
+      const pctPiece = (pieceSize / bgWidth) * 100
+      const thumbFraction = maxX > 0 ? sliderX / maxX : 0
+
+      return h('div', { className: 'pxa-cap', role: 'group', 'aria-label': t('captcha.title') },
+        h('div', { className: 'pxa-cap-head' },
+          h('span', null, t('captcha.title')),
+          h('div', { className: 'pxa-cap-actions' },
+            h('button', { type: 'button', className: 'pxa-text-btn', disabled: busy, onClick: onRefresh }, t('captcha.refresh')),
+            h('button', { type: 'button', className: 'pxa-text-btn', disabled: busy, onClick: onCancel }, t('action.cancel')))),
+        h('div', { className: 'pxa-cap-stage' },
+          challenge.bgImage ? h('img', { className: 'pxa-cap-bg', src: challenge.bgImage, alt: '', draggable: false }) : null,
+          challenge.pieceImage ? h('img', {
+            className: 'pxa-cap-piece',
+            src: challenge.pieceImage,
+            alt: '',
+            draggable: false,
+            style: { left: pctLeft + '%', top: pctTop + '%', width: pctPiece + '%' },
+          }) : null),
+        h('div', {
+          ref: trackRef,
+          className: 'pxa-cap-track',
+          onPointerMove: dragging ? moveDrag : undefined,
+          onPointerUp: dragging ? endDrag : undefined,
+          onPointerCancel: dragging ? endDrag : undefined,
+        },
+          busy ? h('span', null, t('captcha.verifying')) : h('span', null, t('captcha.hint')),
+          h('div', {
+            className: 'pxa-cap-thumb',
+            role: 'slider',
+            tabIndex: 0,
+            'aria-label': t('captcha.hint'),
+            'aria-valuemin': 0,
+            'aria-valuemax': maxX,
+            'aria-valuenow': sliderX,
+            style: { left: 'calc((100% - 38px) * ' + thumbFraction.toFixed(4) + ' + 1px)' },
+            onPointerDown: startDrag,
+          }, '→')),
+        error ? h('p', { className: 'pxa-field-err', role: 'status' }, error) : null)
+    }
+
+    // Pending group-ratio and model-price increases awaiting acknowledgement.
+    function PriceChangesCard(props) {
+      const { t, priceChanges, busyKey, error, onAckGroup, onAckModel, onAckAll } = props
+      const groupItems = (priceChanges && priceChanges.groupRatio) || []
+      const modelItems = (priceChanges && priceChanges.modelPrice) || []
+      const total = groupItems.length + modelItems.length
+      if (total === 0) return null
+
+      const allBusy = busyKey === '__all__'
+      const isEn = t('price.confirm') === 'Confirm'
+      const pickLocaleText = (map) => {
+        if (!map || typeof map !== 'object') return ''
+        return (isEn ? (map.en || map.zh) : (map.zh || map.en)) || Object.values(map)[0] || ''
+      }
+      const formatModelUnit = (price, unit, unitLabels) => {
+        const val = '$' + formatPriceNumber(price)
+        if (!unit) return val
+        const label = pickLocaleText(unitLabels)
+        return label ? val + ' / ' + label : val + ' (' + unit + ')'
+      }
+
+      return h('div', { className: 'pxa-card pxa-price-card' },
+        h('div', { className: 'pxa-price-head' },
+          h('div', { className: 'pxa-row-text' },
+            h('span', { className: 'pxa-price-title' }, h(AlertIcon, { size: 15 }), fillText(t, 'price.title', { count: total })),
+            h('span', { className: 'pxa-row-desc' }, t('price.desc'))),
+          h('button', {
+            type: 'button',
+            className: 'pxa-btn sm primary',
+            disabled: busyKey !== null,
+            'aria-busy': allBusy,
+            onClick: onAckAll,
+          }, allBusy ? h(Spinner, { size: 12 }) : null, allBusy ? t('price.confirming') : t('price.confirmAll'))),
+        h('div', { className: 'pxa-price-list' },
+          groupItems.map((item) => {
+            const key = 'g:' + item.group
+            const itemBusy = busyKey === key || allBusy
+            return h('div', { key, className: 'pxa-price-item' },
+              h('div', { className: 'pxa-price-info' },
+                h('span', { className: 'pxa-price-name' }, item.displayName || item.group),
+                h('span', { className: 'pxa-price-delta' }, fillText(t, 'price.ratioChange', {
+                  prev: formatPriceNumber(item.prevRatio),
+                  curr: formatPriceNumber(item.currentRatio),
+                }))),
+              h('button', {
+                type: 'button',
+                className: 'pxa-btn sm',
+                disabled: busyKey !== null,
+                'aria-busy': itemBusy,
+                onClick: () => onAckGroup(item),
+              }, itemBusy ? h(Spinner, { size: 12 }) : null, itemBusy ? t('price.confirming') : t('price.confirm')))
+          }),
+          modelItems.map((item) => {
+            const key = 'm:' + item.group + ':' + item.model + ':' + (item.tierKey || '') + ':' + (item.channelId || 0)
+            const itemBusy = busyKey === key || allBusy
+            const tier = pickLocaleText(item.tierLabels) || item.tierKey || ''
+            return h('div', { key, className: 'pxa-price-item' },
+              h('div', { className: 'pxa-price-info' },
+                h('span', { className: 'pxa-price-name' },
+                  (item.displayName || item.group) + ' · ' + item.model + (tier ? ' [' + tier + ']' : '')),
+                h('span', { className: 'pxa-price-delta' },
+                  fillText(t, 'price.modelChange', {
+                    prev: formatModelUnit(item.prevPrice, item.prevPriceUnit, item.unitLabels),
+                    curr: formatModelUnit(item.currentPrice, item.currentPriceUnit, item.unitLabels),
+                  }) + (item.fromPlatformDefault ? ' · ' + t('price.fromDefault') : ''))),
+              h('button', {
+                type: 'button',
+                className: 'pxa-btn sm',
+                disabled: busyKey !== null,
+                'aria-busy': itemBusy,
+                onClick: () => onAckModel(item),
+              }, itemBusy ? h(Spinner, { size: 12 }) : null, itemBusy ? t('price.confirming') : t('price.confirm')))
+          })),
+        h(Expand, { open: !!error, role: 'status' },
+          h('p', { className: 'pxa-row-note err' }, error)))
+    }
+
+    // Login card: the password / SMS steps, and the TOTP step of a 2FA challenge
+    // in the same frame. Progress comes from the parent (`signingIn`,
     // `verifying`); `failures` counts sign-ins from this page that came back
     // with an error, each of which shakes the card and asks for the password.
     function LoginCard(props) {
       const {
         t, step, initialUsername, user, message, signingIn, verifying, cancelling, failures,
-        onLogin, onVerify, onBack,
+        smsEnabled, smsInterval, smsCodeLength, pendingSlider,
+        onLogin, onVerify, onBack, onSmsSend, onSmsLogin, onSliderSubmit, onSliderRefresh, onSliderCancel,
       } = props
-      const [form, setForm] = useState(() => ({ username: initialUsername, password: '', otp: '' }))
-      const [missing, setMissing] = useState({ username: false, password: false })
+      const [mode, setMode] = useState('password')
+      const [form, setForm] = useState(() => ({ username: initialUsername, password: '', otp: '', phone: '', smsCode: '' }))
+      const [missing, setMissing] = useState({ username: false, password: false, phone: false, smsCode: false })
       const [showPassword, setShowPassword] = useState(false)
       const [shaking, setShaking] = useOneShot(SHAKE_MS)
       const [slow, setSlow] = useState(false)
+      const [smsSending, setSmsSending] = useState(false)
+      const [smsCooldown, setSmsCooldown] = useState(0)
+      const [smsNotice, setSmsNotice] = useState(null)
+      const [smsLoggingIn, setSmsLoggingIn] = useState(false)
+      const [localSlider, setLocalSlider] = useState(null)
+      const [sliderBusy, setSliderBusy] = useState(false)
+      const [sliderError, setSliderError] = useState(null)
       // The step on screen, and how the latest step change slides in.
       const [shownStep, setShownStep] = useState(step)
       const [slide, setSlide] = useState('')
       const seenFailures = useRef(failures)
       const usernameRef = useRef(null)
       const passwordRef = useRef(null)
+      const phoneRef = useRef(null)
+      const smsCodeRef = useRef(null)
       const id = useId()
 
       if (shownStep !== step) {
@@ -1294,10 +1819,10 @@ window.__ModuleLoader__.load({
       }
       useEffect(() => {
         setSlow(false)
-        if (!signingIn) return undefined
+        if (!signingIn && !smsLoggingIn) return undefined
         const timer = setTimeout(() => setSlow(true), SLOW_SIGN_IN_MS)
         return () => clearTimeout(timer)
-      }, [signingIn])
+      }, [signingIn, smsLoggingIn])
       useEffect(() => {
         if (failures === seenFailures.current) return
         seenFailures.current = failures
@@ -1305,11 +1830,22 @@ window.__ModuleLoader__.load({
         setForm((f) => ({ ...f, password: '', otp: '' }))
         if (passwordRef.current) passwordRef.current.focus()
       }, [failures])
+      useEffect(() => {
+        if (smsCooldown <= 0) return undefined
+        const timer = setInterval(() => {
+          setSmsCooldown((sec) => (sec > 1 ? sec - 1 : 0))
+        }, 1000)
+        return () => clearInterval(timer)
+      }, [smsCooldown > 0])
+
+      const activeSlider = localSlider ? localSlider.challenge : (mode === 'password' ? pendingSlider : null)
+      const activeSliderScene = localSlider ? localSlider.scene : 'login'
 
       const change = (field) => (e) => {
         const value = e.target.value
         setForm((f) => ({ ...f, [field]: value }))
         setMissing((m) => (m[field] ? { ...m, [field]: false } : m))
+        if (field === 'phone' || field === 'smsCode') setSmsNotice(null)
       }
       const submitLogin = (e) => {
         e.preventDefault()
@@ -1317,7 +1853,7 @@ window.__ModuleLoader__.load({
         const name = form.username.trim()
         const absent = { username: name === '', password: form.password === '' }
         if (absent.username || absent.password) {
-          setMissing(absent)
+          setMissing((m) => ({ ...m, ...absent }))
           setShaking(true)
           const first = absent.username ? usernameRef.current : passwordRef.current
           if (first) first.focus()
@@ -1325,6 +1861,114 @@ window.__ModuleLoader__.load({
         }
         // The host holds the password from here on; drop it from the field.
         void onLogin(name, form.password).then(() => setForm((f) => ({ ...f, password: '' })))
+      }
+      const sendSms = async (captchaToken) => {
+        if (smsSending || smsCooldown > 0 || !onSmsSend) return
+        const phone = normalizePhoneInput(form.phone)
+        if (!phone) {
+          setMissing((m) => ({ ...m, phone: true }))
+          setShaking(true)
+          if (phoneRef.current) phoneRef.current.focus()
+          return
+        }
+        setSmsSending(true)
+        setSmsNotice(null)
+        try {
+          const res = await onSmsSend(phone, captchaToken)
+          if (res && res.ok) {
+            setSmsCooldown(Number(res.interval) || Number(smsInterval) || 60)
+            setSmsNotice({ tone: 'info', text: t('sms.sent') })
+            if (smsCodeRef.current) smsCodeRef.current.focus()
+          } else if (res && res.code === 'SLIDER_REQUIRED' && res.challenge) {
+            setSliderError(null)
+            setLocalSlider({ scene: 'sms_verification', kind: 'sms-send', challenge: res.challenge })
+          } else {
+            if (res && Number(res.retryAfter) > 0) setSmsCooldown(Number(res.retryAfter))
+            setSmsNotice({ tone: 'err', text: (res && res.message) || t('err.phone') })
+            setShaking(true)
+          }
+        } finally {
+          setSmsSending(false)
+        }
+      }
+      const submitSmsLogin = async (e, captchaToken) => {
+        if (e && typeof e.preventDefault === 'function') e.preventDefault()
+        if (smsLoggingIn || !onSmsLogin) return
+        const phone = normalizePhoneInput(form.phone)
+        const code = form.smsCode.trim()
+        const absent = { phone: !phone, smsCode: code === '' }
+        if (absent.phone || absent.smsCode) {
+          setMissing((m) => ({ ...m, ...absent }))
+          setShaking(true)
+          const first = absent.phone ? phoneRef.current : smsCodeRef.current
+          if (first) first.focus()
+          return
+        }
+        setSmsLoggingIn(true)
+        setSmsNotice(null)
+        try {
+          const res = await onSmsLogin(phone, code, captchaToken)
+          if (res && res.ok) {
+            setForm((f) => ({ ...f, smsCode: '' }))
+          } else if (res && res.code === 'SLIDER_REQUIRED' && res.challenge) {
+            setSliderError(null)
+            setLocalSlider({ scene: 'login_sms', kind: 'sms-login', challenge: res.challenge })
+          } else {
+            setSmsNotice({ tone: 'err', text: (res && res.message) || t('err.smsCode') })
+            setShaking(true)
+          }
+        } finally {
+          setSmsLoggingIn(false)
+        }
+      }
+      const handleSliderSubmit = async (challengeId, sliderX, track) => {
+        if (!onSliderSubmit) return
+        setSliderBusy(true)
+        setSliderError(null)
+        try {
+          const res = await onSliderSubmit(challengeId, sliderX, track)
+          if (!res || !res.ok) {
+            setSliderError((res && res.message) || t('captcha.hint'))
+            return
+          }
+          const pending = localSlider
+          setLocalSlider(null)
+          if (pending && pending.kind === 'sms-send') {
+            await sendSms(res.token)
+          } else if (pending && pending.kind === 'sms-login') {
+            await submitSmsLogin(null, res.token)
+          } else {
+            setSmsNotice({ tone: 'info', text: t('captcha.verified') })
+          }
+        } finally {
+          setSliderBusy(false)
+        }
+      }
+      const handleSliderRefresh = async () => {
+        if (!onSliderRefresh) return
+        setSliderBusy(true)
+        setSliderError(null)
+        try {
+          const res = await onSliderRefresh(activeSliderScene)
+          if (res && res.ok && res.mode === 'slider' && res.challenge) {
+            if (localSlider) setLocalSlider({ ...localSlider, challenge: res.challenge })
+          } else if (res && res.ok && res.mode === 'pow') {
+            const pending = localSlider
+            setLocalSlider(null)
+            if (pending && pending.kind === 'sms-send') await sendSms(res.token)
+            else if (pending && pending.kind === 'sms-login') await submitSmsLogin(null, res.token)
+            else setSmsNotice({ tone: 'info', text: t('captcha.verified') })
+          } else if (res && res.message) {
+            setSliderError(res.message)
+          }
+        } finally {
+          setSliderBusy(false)
+        }
+      }
+      const handleSliderCancel = () => {
+        setLocalSlider(null)
+        setSliderError(null)
+        if (onSliderCancel) onSliderCancel()
       }
       const submitOtp = (code) => {
         if (verifying || cancelling || code.length < OTP_LENGTH) return
@@ -1340,15 +1984,35 @@ window.__ModuleLoader__.load({
         void onBack()
       }
 
+      const activeMessage = mode === 'sms' ? smsNotice : (smsNotice && smsNotice.tone === 'info' ? smsNotice : message)
       const messageId = id + '-msg'
-      const messageLine = message
-        ? h('p', { id: messageId, className: 'pxa-msg' + (message.tone === 'info' ? ' info' : '') },
-          h(AlertIcon), h('span', null, message.text))
+      const messageLine = activeMessage
+        ? h('p', { id: messageId, className: 'pxa-msg' + (activeMessage.tone === 'info' ? ' info' : '') },
+          h(AlertIcon), h('span', null, activeMessage.text))
         : null
       const head = (title, sub) => h('div', { className: 'pxa-login-head' },
         h('h2', { className: 'pxa-login-title' }, title),
         h('p', { className: 'pxa-login-sub' }, sub))
       const stepClass = 'pxa-step' + (slide ? ' ' + slide : '')
+      const modeTabs = smsEnabled
+        ? h('div', { className: 'pxa-tabs', role: 'tablist' },
+          h('button', {
+            type: 'button',
+            role: 'tab',
+            'aria-selected': mode === 'password',
+            className: 'pxa-tab' + (mode === 'password' ? ' active' : ''),
+            disabled: signingIn || smsLoggingIn,
+            onClick: () => { setMode('password'); setSmsNotice(null); setLocalSlider(null) },
+          }, t('login.tab.password')),
+          h('button', {
+            type: 'button',
+            role: 'tab',
+            'aria-selected': mode === 'sms',
+            className: 'pxa-tab' + (mode === 'sms' ? ' active' : ''),
+            disabled: signingIn || smsLoggingIn,
+            onClick: () => { setMode('sms'); setSmsNotice(null); setLocalSlider(null) },
+          }, t('login.tab.sms')))
+        : null
 
       let content
       if (step === 'otp') {
@@ -1364,11 +2028,11 @@ window.__ModuleLoader__.load({
               maxLength: OTP_LENGTH,
               disabled: verifying || cancelling,
               'aria-label': t('field.otp'),
-              'aria-describedby': message ? messageId : undefined,
+              'aria-describedby': activeMessage ? messageId : undefined,
               onChange: typeOtp,
             }),
             h('div', null,
-              h(Expand, { open: message !== null, className: 'drop', role: 'status' }, messageLine),
+              h(Expand, { open: activeMessage !== null, className: 'drop', role: 'status' }, messageLine),
               h('div', { className: 'pxa-otp-actions' },
                 h('button', {
                   type: 'submit',
@@ -1383,9 +2047,81 @@ window.__ModuleLoader__.load({
                   'aria-busy': cancelling,
                   onClick: back,
                 }, t('action.back'))))))
+      } else if (smsEnabled && mode === 'sms') {
+        const codeMax = Number(smsCodeLength) || 6
+        content = h('div', { key: 'sms', className: stepClass },
+          head(t('login.title'), fillText(t, 'login.subtitle', { site: SITE_HOST })),
+          modeTabs,
+          h('form', { className: 'pxa-form', onSubmit: (e) => void submitSmsLogin(e) },
+            h('div', { className: 'pxa-field' },
+              h('label', { className: 'pxa-label', htmlFor: id + '-phone' }, t('field.phone')),
+              h('input', {
+                ref: phoneRef,
+                id: id + '-phone',
+                className: 'pxa-input',
+                name: 'phone',
+                inputMode: 'tel',
+                autoComplete: 'tel',
+                placeholder: t('field.phone.placeholder'),
+                value: form.phone,
+                disabled: smsLoggingIn,
+                'aria-invalid': missing.phone,
+                'aria-describedby': missing.phone ? id + '-phone-err' : undefined,
+                onChange: change('phone'),
+              }),
+              missing.phone ? h('p', { id: id + '-phone-err', className: 'pxa-field-err' }, t('err.phone')) : null),
+            h('div', { className: 'pxa-field' },
+              h('label', { className: 'pxa-label', htmlFor: id + '-smscode' }, t('field.smsCode')),
+              h('div', { className: 'pxa-sms-row' },
+                h('input', {
+                  ref: smsCodeRef,
+                  id: id + '-smscode',
+                  className: 'pxa-input',
+                  name: 'smsCode',
+                  inputMode: 'numeric',
+                  autoComplete: 'one-time-code',
+                  maxLength: codeMax,
+                  placeholder: t('field.smsCode.placeholder'),
+                  value: form.smsCode,
+                  disabled: smsLoggingIn,
+                  'aria-invalid': missing.smsCode,
+                  'aria-describedby': missing.smsCode ? id + '-smscode-err' : undefined,
+                  onChange: (e) => {
+                    const digits = e.target.value.replace(/\D/g, '').slice(0, codeMax)
+                    setForm((f) => ({ ...f, smsCode: digits }))
+                    setMissing((m) => (m.smsCode ? { ...m, smsCode: false } : m))
+                  },
+                }),
+                h('button', {
+                  type: 'button',
+                  className: 'pxa-btn',
+                  disabled: smsSending || smsLoggingIn || smsCooldown > 0,
+                  'aria-busy': smsSending,
+                  onClick: () => void sendSms(),
+                }, smsSending ? h(Spinner) : null, smsSending
+                  ? t('action.sendingSms')
+                  : smsCooldown > 0 ? fillText(t, 'action.resendSms', { sec: smsCooldown }) : t('action.sendSms'))),
+              missing.smsCode ? h('p', { id: id + '-smscode-err', className: 'pxa-field-err' }, t('err.smsCode')) : null),
+            activeSlider ? h(SliderCaptchaBox, {
+              t,
+              challenge: activeSlider,
+              busy: sliderBusy,
+              error: sliderError,
+              onSubmit: handleSliderSubmit,
+              onRefresh: handleSliderRefresh,
+              onCancel: handleSliderCancel,
+            }) : null,
+            h('div', null,
+              h(Expand, { open: activeMessage !== null, className: 'drop', role: 'status' }, messageLine),
+              h('button', { type: 'submit', className: 'pxa-btn primary block', disabled: smsLoggingIn, 'aria-busy': smsLoggingIn },
+                smsLoggingIn ? h(Spinner) : null, smsLoggingIn ? t('action.loggingIn') : t('action.login')),
+              h(Expand, { open: smsLoggingIn && slow, role: 'status' },
+                h('p', { className: 'pxa-slow' }, t('login.slow'))))),
+          h('p', { className: 'pxa-login-foot' }, h(ShieldIcon), h('span', null, t('hint.smsSession'))))
       } else {
         content = h('div', { key: 'password', className: stepClass },
           head(t('login.title'), fillText(t, 'login.subtitle', { site: SITE_HOST })),
+          modeTabs,
           h('form', { className: 'pxa-form', onSubmit: submitLogin },
             h('div', { className: 'pxa-field' },
               h('label', { className: 'pxa-label', htmlFor: id + '-user' }, t('field.username')),
@@ -1420,7 +2156,7 @@ window.__ModuleLoader__.load({
                   'aria-invalid': missing.password,
                   'aria-describedby': [
                     missing.password ? id + '-pass-err' : '',
-                    message && message.tone === 'err' ? messageId : '',
+                    activeMessage && activeMessage.tone === 'err' ? messageId : '',
                   ].filter(Boolean).join(' ') || undefined,
                   onChange: change('password'),
                 }),
@@ -1433,8 +2169,17 @@ window.__ModuleLoader__.load({
                   onClick: () => setShowPassword((v) => !v),
                 }, showPassword ? h(EyeOffIcon) : h(EyeIcon))),
               missing.password ? h('p', { id: id + '-pass-err', className: 'pxa-field-err' }, t('err.password')) : null),
+            activeSlider ? h(SliderCaptchaBox, {
+              t,
+              challenge: activeSlider,
+              busy: sliderBusy,
+              error: sliderError,
+              onSubmit: handleSliderSubmit,
+              onRefresh: handleSliderRefresh,
+              onCancel: handleSliderCancel,
+            }) : null,
             h('div', null,
-              h(Expand, { open: message !== null, className: 'drop', role: 'status' }, messageLine),
+              h(Expand, { open: activeMessage !== null, className: 'drop', role: 'status' }, messageLine),
               h('button', { type: 'submit', className: 'pxa-btn primary block', disabled: signingIn, 'aria-busy': signingIn },
                 signingIn ? h(Spinner) : null, signingIn ? t('action.loggingIn') : t('action.login')),
               h(Expand, { open: signingIn && slow, role: 'status' },
@@ -1451,6 +2196,10 @@ window.__ModuleLoader__.load({
     function PixelSection(props) {
       const { api, remote, t } = props
       const [view, setView] = useState({ status: 'loading', error: null, section: null, creds: {} })
+      // Host bridge snapshot: site flags (SMS), pending price changes, pending slider.
+      const [meta, setMeta] = useState(null)
+      const [priceBusyKey, setPriceBusyKey] = useState(null)
+      const [priceError, setPriceError] = useState(null)
       // Page action in flight (login | verify | cancel | logout) and its wire failure.
       const [action, setAction] = useState(null)
       const [notice, setNotice] = useState(null)
@@ -1471,6 +2220,12 @@ window.__ModuleLoader__.load({
       const autoRefreshed = useRef(false)
       const generationRef = useRef(0)
 
+      const loadMeta = useCallback(async (query) => {
+        const data = await bridgeGetMeta(query)
+        if (data) setMeta(data)
+        return data
+      }, [])
+
       const load = useCallback(async () => {
         const generation = ++generationRef.current
         try {
@@ -1489,11 +2244,11 @@ window.__ModuleLoader__.load({
         }
       }, [api])
 
-      useEffect(() => { void load() }, [load])
+      useEffect(() => { void load(); void loadMeta() }, [load, loadMeta])
 
       useEffect(() => {
         if (!remote || typeof remote.$on !== 'function') return undefined
-        const reload = () => { void load() }
+        const reload = () => { void load(); void loadMeta() }
         const disposers = [
           remote.$on('settings/document-updated', () => reload()),
           remote.$on('credentials/record-updated', reload),
@@ -1501,7 +2256,7 @@ window.__ModuleLoader__.load({
           remote.$on('llm/adapters-updated', reload),
         ]
         return () => { for (const dispose of disposers) dispose() }
-      }, [remote, load])
+      }, [remote, load, loadMeta])
 
       // The host consumes a credential when its step ends, whatever the
       // outcome: a configured password means a sign-in is in flight, a
@@ -1551,6 +2306,7 @@ window.__ModuleLoader__.load({
         if (auth.state === 'ok') {
           setAttempt(null)
           setWelcome(true)
+          void loadMeta('refreshPrices=1')
         } else if (session) {
           // Signed in, groups still loading: wait for 'ok', or a new error.
           if (auth.state === 'error' && !stale) setAttempt(null)
@@ -1559,8 +2315,9 @@ window.__ModuleLoader__.load({
         } else if (auth.state === 'error') {
           setAttempt(null)
           setFailures((n) => n + 1)
+          void loadMeta()
         }
-      }, [attempt, action, credPending, session, stale, auth.state])
+      }, [attempt, action, credPending, session, stale, auth.state, loadMeta])
 
       const run = useCallback(async (name, fn) => {
         setAction(name)
@@ -1585,6 +2342,90 @@ window.__ModuleLoader__.load({
         // never flashes idle between the two.
         await load()
       })
+
+      const smsSend = (phone, captchaToken) => bridgePostAction({
+        action: 'sms-send',
+        phone,
+        ...(captchaToken ? { captchaToken } : {}),
+      })
+
+      const smsLogin = async (phone, code, captchaToken) => {
+        setOtpFailure(null)
+        const res = await bridgePostAction({
+          action: 'sms-login',
+          phone,
+          code,
+          ...(captchaToken ? { captchaToken } : {}),
+        })
+        if (res && res.ok) {
+          if (!res.requireVerification) setWelcome(true)
+          await load()
+          await loadMeta('refreshPrices=1')
+        }
+        return res
+      }
+
+      const sliderSubmit = async (challengeId, sliderX, track) => {
+        const res = await bridgePostAction({ action: 'captcha-verify', challengeId, sliderX, track })
+        if (res && res.ok) void loadMeta()
+        return res
+      }
+
+      const sliderRefresh = async (scene) => {
+        const res = await bridgePostAction({ action: 'captcha-refresh', scene })
+        if (res && res.ok) void loadMeta()
+        return res
+      }
+
+      const sliderCancel = () => {
+        setMeta((m) => (m ? { ...m, pendingSlider: null } : m))
+      }
+
+      const ackGroupRatio = async (item) => {
+        const key = 'g:' + item.group
+        setPriceBusyKey(key)
+        setPriceError(null)
+        try {
+          const res = await bridgePostAction({ action: 'ack-group-ratio', group: item.group, ratio: item.currentRatio })
+          if (res && res.priceChanges) setMeta((m) => (m ? { ...m, priceChanges: res.priceChanges } : m))
+          if (!res || !res.ok) setPriceError((res && res.message) || t('picker.unknownError'))
+        } finally {
+          setPriceBusyKey(null)
+        }
+      }
+
+      const ackModelPrice = async (item) => {
+        const key = 'm:' + item.group + ':' + item.model + ':' + (item.tierKey || '') + ':' + (item.channelId || 0)
+        setPriceBusyKey(key)
+        setPriceError(null)
+        try {
+          const res = await bridgePostAction({
+            action: 'ack-model-price',
+            group: item.group,
+            channelId: item.channelId,
+            model: item.model,
+            tierKey: item.tierKey,
+            price: item.currentPrice,
+            priceUnit: item.currentPriceUnit,
+          })
+          if (res && res.priceChanges) setMeta((m) => (m ? { ...m, priceChanges: res.priceChanges } : m))
+          if (!res || !res.ok) setPriceError((res && res.message) || t('picker.unknownError'))
+        } finally {
+          setPriceBusyKey(null)
+        }
+      }
+
+      const ackAllPrices = async () => {
+        setPriceBusyKey('__all__')
+        setPriceError(null)
+        try {
+          const res = await bridgePostAction({ action: 'ack-all-prices' })
+          if (res && res.priceChanges) setMeta((m) => (m ? { ...m, priceChanges: res.priceChanges } : m))
+          if (!res || !res.ok) setPriceError((res && res.message) || t('picker.unknownError'))
+        } finally {
+          setPriceBusyKey(null)
+        }
+      }
 
       const verify = (code) => run('verify', async () => {
         setAttempt({ kind: 'verify', state: auth.state, message: auth.message })
@@ -1617,6 +2458,7 @@ window.__ModuleLoader__.load({
         for (const ref of Object.values(REFS)) {
           await api.credentials.unset(ref)
         }
+        setMeta((m) => (m ? { ...m, groups: {}, priceChanges: { groupRatio: [], modelPrice: [], updatedAt: 0, error: '' }, pendingSlider: null } : m))
       })
 
       // Ask the host to refetch balance + groups (or, while disconnected, to
@@ -1627,9 +2469,10 @@ window.__ModuleLoader__.load({
         setRefreshError(null)
         clearTimeout(refreshTimer.current)
         refreshTimer.current = setTimeout(() => setRefreshing(false), REFRESH_SPIN_MS)
+        void loadMeta('refreshPrices=1')
         api.settings.mutate(NS, [{ op: 'set', path: ['refreshAt'], value: Date.now() }])
           .catch((error) => { setRefreshing(false); setRefreshError(msg(error)) })
-      }, [api])
+      }, [api, loadMeta])
       const authKey = JSON.stringify(auth)
       useEffect(() => { setRefreshing(false) }, [authKey])
       useEffect(() => () => clearTimeout(refreshTimer.current), [])
@@ -1685,6 +2528,10 @@ window.__ModuleLoader__.load({
       // Each block fades in on mount, 40 ms after the one above it.
       const block = (key, el) => blocks.push(h('div', { key, className: 'pxa-enter', style: { '--pxa-i': blocks.length } }, el))
       const bar = (width, height) => h('span', { className: 'pxa-skel', style: { width, height } })
+      const siteFlags = (meta && meta.site) || {}
+      const priceChanges = meta && meta.priceChanges
+      const pendingPriceCount = ((priceChanges && priceChanges.groupRatio) || []).length
+        + ((priceChanges && priceChanges.modelPrice) || []).length
 
       if (skeleton) {
         block('skeleton-identity', h('div', { className: 'pxa-card pxa-identity', 'aria-hidden': true },
@@ -1715,6 +2562,17 @@ window.__ModuleLoader__.load({
         }))
         if (connected) {
           block('balance', h(BalanceCard, { t, profile, refreshing, error: refreshError, onRefresh: requestRefresh }))
+          if (pendingPriceCount > 0) {
+            block('price-changes', h(PriceChangesCard, {
+              t,
+              priceChanges,
+              busyKey: priceBusyKey,
+              error: priceError,
+              onAckGroup: ackGroupRatio,
+              onAckModel: ackModelPrice,
+              onAckAll: ackAllPrices,
+            }))
+          }
         } else {
           block('retry', h(NoticeCard, {
             tone: refreshError ? 'err' : 'warn',
@@ -1738,9 +2596,18 @@ window.__ModuleLoader__.load({
           verifying,
           cancelling: action === 'cancel' || returning,
           failures,
+          smsEnabled: siteFlags.smsVerification === true,
+          smsInterval: siteFlags.smsSendInterval || 60,
+          smsCodeLength: siteFlags.smsCodeLength || 6,
+          pendingSlider: (meta && meta.pendingSlider) || null,
           onLogin: login,
           onVerify: verify,
           onBack: cancelChallenge,
+          onSmsSend: smsSend,
+          onSmsLogin: smsLogin,
+          onSliderSubmit: sliderSubmit,
+          onSliderRefresh: sliderRefresh,
+          onSliderCancel: sliderCancel,
         }))
         block('version', h('div', { className: 'pxa-card pxa-rows' }, h(VersionRow, rowProps)))
       }
@@ -1890,6 +2757,74 @@ window.__ModuleLoader__.load({
         .pxm-chip:hover:not(:disabled) { background: var(--dsw-alias-interactive-bg-hover); }
         .pxm-chip.on { color: var(--dsw-alias-label-primary); font-weight: 600;
           border-color: var(--dsw-alias-label-secondary); }
+        .pxm-toolbar {
+          display: flex; align-items: center; justify-content: space-between; gap: 6px;
+          flex-wrap: wrap; margin: 0 0 4px; padding: 2px 2px 4px;
+          border-bottom: 0.5px solid var(--dsw-alias-border-l2, rgba(128,128,128,.14));
+        }
+        .pxm-tgroup { display: flex; align-items: center; gap: 4px; flex-wrap: wrap; }
+        .pxm-pill {
+          height: 22px; padding: 0 8px; border-radius: 999px; font: inherit; font-size: 11px;
+          line-height: 20px; cursor: pointer; display: inline-flex; align-items: center; gap: 3px;
+          color: var(--dsw-alias-label-secondary); background: transparent;
+          border: 0.5px solid var(--dsw-alias-border-l3, rgba(128,128,128,.22));
+        }
+        .pxm-pill:hover { background: var(--dsw-alias-interactive-bg-hover); }
+        .pxm-pill.on {
+          color: var(--dsw-alias-label-primary); font-weight: 600;
+          background: var(--dsw-alias-interactive-bg-hover, rgba(128,128,128,.12));
+          border-color: var(--dsw-alias-label-secondary);
+        }
+        .pxm-row.closed { opacity: 0.58; }
+        .pxm-star {
+          flex: none; display: inline-flex; align-items: center; justify-content: center;
+          width: 18px; height: 18px; border-radius: 4px; color: var(--dsw-alias-label-dimmed);
+          cursor: pointer;
+        }
+        .pxm-star:hover { background: var(--dsw-alias-interactive-bg-hover); color: var(--dsw-alias-label-primary); }
+        .pxm-star.on { color: #eab308; }
+        .pxm-ghead { display: flex; align-items: center; gap: 4px; min-width: 0; }
+        .pxm-tags { display: flex; align-items: center; gap: 4px; flex-wrap: wrap; margin-top: 1px; }
+        .pxm-tag {
+          display: inline-flex; align-items: center; padding: 0 5px; border-radius: 4px;
+          font-size: 10px; line-height: 15px; font-weight: 500; white-space: nowrap;
+        }
+        .pxm-tag.rec {
+          color: var(--dsw-alias-state-business-primary, #4d6bfe);
+          background: color-mix(in srgb, var(--dsw-alias-state-business-primary, #4d6bfe) 12%, transparent);
+        }
+        .pxm-tag.warn {
+          color: var(--dsw-alias-state-warn-label, #b07000);
+          background: color-mix(in srgb, var(--dsw-alias-state-warn-label, #b07000) 14%, transparent);
+        }
+        .pxm-tag.danger {
+          color: var(--dsw-alias-state-error-primary, #d1242f);
+          background: color-mix(in srgb, var(--dsw-alias-state-error-primary, #d1242f) 14%, transparent);
+        }
+        .pxm-tag.closed {
+          color: var(--dsw-alias-label-tertiary);
+          background: var(--dsw-alias-interactive-bg-hover, rgba(128,128,128,.12));
+        }
+        .pxm-subhead {
+          display: flex; align-items: center; gap: 6px; flex-wrap: wrap;
+          padding: 0 8px 4px; font-size: 11px; line-height: 16px;
+          color: var(--dsw-alias-label-tertiary);
+        }
+        .pxm-banner {
+          margin: 0 4px 6px; padding: 6px 8px; border-radius: var(--dsw-radius-md, 8px);
+          font-size: 11px; line-height: 16px; display: flex; align-items: flex-start; gap: 6px;
+          background: color-mix(in srgb, var(--dsw-alias-state-warn-label, #b07000) 10%, transparent);
+          color: var(--dsw-alias-state-warn-label, #b07000);
+        }
+        .pxm-banner.danger {
+          background: color-mix(in srgb, var(--dsw-alias-state-error-primary, #d1242f) 10%, transparent);
+          color: var(--dsw-alias-state-error-primary, #d1242f);
+        }
+        .pxm-model-badge {
+          flex: none; padding: 0 5px; border-radius: 4px; font-size: 10px; line-height: 16px;
+          color: var(--dsw-alias-label-secondary);
+          background: var(--dsw-alias-interactive-bg-hover, rgba(128,128,128,.12));
+        }
       `
       document.head.appendChild(style)
       return () => style.remove()
@@ -1904,12 +2839,15 @@ window.__ModuleLoader__.load({
 
     function SplitModelSelect(props) {
       // `tp` is the page's copy function, injected by apply below.
-      const { locked, available, directory, load, select, tp: t } = props
+      const { locked, available, directory, load, select, tp: t, resolveText } = props
       const useSyncExternalStore = React.useSyncExternalStore
       const state = useSyncExternalStore((fn) => directory.subscribe(fn), () => directory.getSnapshot())
       const [open, setOpen] = useState(false)
       const [query, setQuery] = useState('')
       const [activeGroup, setActiveGroup] = useState(null)
+      const [filterMode, setFilterMode] = useState('all')
+      const [sortMode, setSortMode] = useState('default')
+      const [groupMeta, setGroupMeta] = useState({})
       const [hl, setHl] = useState(0)
       const [pos, setPos] = useState(null)
       const [error, setError] = useState(null)
@@ -1920,43 +2858,140 @@ window.__ModuleLoader__.load({
       const rowRefs = useRef([])
       const id = useId()
 
+      const localized = useCallback((value) => {
+        if (typeof value === 'string') return value
+        if (typeof resolveText === 'function' && value != null) return resolveText(value)
+        if (value && typeof value === 'object') return value.zh || value.en || Object.values(value)[0] || ''
+        return ''
+      }, [resolveText])
+
+      const fetchMeta = useCallback(() => {
+        void bridgeGetMeta().then((data) => {
+          if (data && data.groups && typeof data.groups === 'object') setGroupMeta(data.groups)
+        })
+      }, [])
+
       const groupName = (g) => (g.id === 'deepseek-account' ? t('picker.account') : String(g.name || g.id))
       const ratioText = (ratio) => (ratio === RATIO_AUTO ? t('picker.ratio.auto') : ratio)
-      const groups = React.useMemo(() => orderProviders(state.groups || []).map((g) => {
-        const parts = splitRatio(groupName(g))
-        // PIXEL routes are `pixel/<site group key>`; the key is the group ID.
-        const key = String(g.id).startsWith('pixel/') ? String(g.id).slice(6) : ''
-        return { id: g.id, key, models: g.models || [], name: parts.name, ratio: parts.ratio }
-      }), [state.groups, t])
+      const hasRichMeta = React.useMemo(() => Object.keys(groupMeta).length > 0, [groupMeta])
+
+      const groups = React.useMemo(() => {
+        const base = orderProviders(state.groups || []).map((g, orderIndex) => {
+          const parts = splitRatio(groupName(g))
+          // PIXEL routes are `pixel/<site group key>`; the key is the group ID.
+          const key = String(g.id).startsWith('pixel/') ? String(g.id).slice(6) : ''
+          const meta = groupMeta[g.id] || null
+          const rawRatio = meta && typeof meta.rawRatio === 'number'
+            ? meta.rawRatio
+            : (parts.ratio && /^\d+(?:\.\d+)?$/.test(parts.ratio) ? Number(parts.ratio) : null)
+          return {
+            id: g.id,
+            key,
+            orderIndex,
+            native: !String(g.id).startsWith('pixel/'),
+            models: g.models || [],
+            name: parts.name,
+            ratio: parts.ratio,
+            rawRatio,
+            meta,
+            isRoom: !!(meta && meta.isRoom),
+            isFavorited: !!(meta && meta.isFavorited),
+            recommended: !!(meta && meta.recommendation && meta.recommendation.pool === 'recommended'),
+            eligibleRec: !!(meta && meta.recommendation && (meta.recommendation.pool === 'recommended' || meta.recommendation.eligible)),
+            recRank: meta && meta.recommendation && meta.recommendation.rank > 0 ? meta.recommendation.rank : 999999,
+            quality: meta && meta.recommendation ? (Number(meta.recommendation.qualityLowerBound) || 0) : 0,
+            ratingAvg: meta && meta.rating ? (Number(meta.rating.avg) || 0) : 0,
+            anomalyFlags: (meta && Array.isArray(meta.anomalyFlags)) ? meta.anomalyFlags : [],
+            accessRestriction: (meta && meta.accessRestriction) || '',
+            nextOpenAt: (meta && Number(meta.nextOpenAt)) || 0,
+            description: (meta && meta.description) || '',
+            provider: (meta && meta.provider) || '',
+          }
+        })
+        if (!hasRichMeta) return base
+        return base.slice().sort((a, b) => {
+          if (a.native !== b.native) return a.native ? -1 : 1
+          if (a.native && b.native) return a.orderIndex - b.orderIndex
+          if (a.isFavorited !== b.isFavorited) return a.isFavorited ? -1 : 1
+          const aClosed = !!a.accessRestriction
+          const bClosed = !!b.accessRestriction
+          if (aClosed !== bClosed) return aClosed ? 1 : -1
+          if (sortMode === 'rec') {
+            if (a.recommended !== b.recommended) return a.recommended ? -1 : 1
+            if (a.recRank !== b.recRank) return a.recRank - b.recRank
+            if (a.quality !== b.quality) return b.quality - a.quality
+            if (a.ratingAvg !== b.ratingAvg) return b.ratingAvg - a.ratingAvg
+            return a.orderIndex - b.orderIndex
+          }
+          if (sortMode === 'ratio') {
+            const ar = a.rawRatio === null ? Number.MAX_SAFE_INTEGER : a.rawRatio
+            const br = b.rawRatio === null ? Number.MAX_SAFE_INTEGER : b.rawRatio
+            if (ar !== br) return ar - br
+            return a.orderIndex - b.orderIndex
+          }
+          return a.orderIndex - b.orderIndex
+        })
+      }, [state.groups, groupMeta, hasRichMeta, sortMode, t])
+
+      const favCount = React.useMemo(() => groups.filter((g) => g.isFavorited).length, [groups])
 
       const current = state.current
       const currentGroup = current ? groups.find((g) => g.id === current.provider) : undefined
       const currentModel = currentGroup ? currentGroup.models.find((m) => m.id === current.model) : undefined
       const reasoning = currentModel && currentModel.reasoning
       const effort = (current && current.reasoningEffort) || (reasoning && reasoning.defaultEffort)
+      const effortObj = reasoning ? (reasoning.efforts || []).find((e) => e.id === effort) : undefined
       const effortName = reasoning
-        ? ((reasoning.efforts || []).find((e) => e.id === effort) || {}).name || effort || t('picker.defaultEffort')
+        ? (effortObj ? localized(effortObj.name) : '') || effort || t('picker.defaultEffort')
         : state.retainedEffort
       const busy = state.pending != null
 
-      // While searching, the left column narrows to groups with hits.
+      // While searching or filtering, the left column narrows to matching groups.
       const visibleGroups = React.useMemo(() => {
+        let list = groups
+        if (filterMode === 'fav') list = list.filter((g) => g.isFavorited)
+        else if (filterMode === 'rec') list = list.filter((g) => g.eligibleRec)
         const q = query.trim().toLowerCase()
-        if (!q) return groups
-        return groups.filter((g) => matchModels(g.models, query).length > 0
-          || g.name.toLowerCase().includes(q) || g.key.toLowerCase().includes(q))
-      }, [groups, query])
+        if (!q) return list
+        return list.filter((g) => matchModels(g.models, query).length > 0
+          || g.name.toLowerCase().includes(q)
+          || g.key.toLowerCase().includes(q)
+          || g.description.toLowerCase().includes(q)
+          || g.provider.toLowerCase().includes(q))
+      }, [groups, filterMode, query])
       const shownGroup = visibleGroups.find((g) => g.id === activeGroup) || visibleGroups[0]
-      // A query that hit the group itself (name / ID) lists all its models.
+      // A query that hit the group itself (name / ID / description / provider) lists all its models.
       const groupHit = (g) => {
         const q = query.trim().toLowerCase()
-        return !!q && (g.name.toLowerCase().includes(q) || g.key.toLowerCase().includes(q))
+        return !!q && (g.name.toLowerCase().includes(q)
+          || g.key.toLowerCase().includes(q)
+          || g.description.toLowerCase().includes(q)
+          || g.provider.toLowerCase().includes(q))
       }
       const shownModels = shownGroup
         ? (groupHit(shownGroup) && matchModels(shownGroup.models, query).length === 0
           ? shownGroup.models
           : matchModels(shownGroup.models, query))
         : []
+
+      const toggleGroupFavorite = (g, e) => {
+        if (e) { e.stopPropagation(); e.preventDefault() }
+        if (!g.key || !g.isRoom) return
+        const nextFav = !g.isFavorited
+        setGroupMeta((prev) => ({
+          ...prev,
+          [g.id]: { ...(prev[g.id] || {}), isFavorited: nextFav },
+        }))
+        void bridgePostAction({ action: 'toggle-favorite', group: g.key, favorite: nextFav }).then((res) => {
+          if (!res || !res.ok) {
+            setGroupMeta((prev) => ({
+              ...prev,
+              [g.id]: { ...(prev[g.id] || {}), isFavorited: !nextFav },
+            }))
+            if (res && res.message) setError(res.message)
+          }
+        })
+      }
 
       const place = useCallback(() => {
         const r = triggerRef.current && triggerRef.current.getBoundingClientRect()
@@ -2002,6 +3037,7 @@ window.__ModuleLoader__.load({
         setHl(idx)
         setOpen(true)
         load()
+        fetchMeta()
       }
       const close = (focus) => {
         setOpen(false)
@@ -2066,9 +3102,71 @@ window.__ModuleLoader__.load({
         }
       }
 
+      const groupTooltip = (g) => {
+        const lines = [
+          g.name,
+          g.key ? fillText(t, 'picker.tip.id', { id: g.key }) : '',
+          g.ratio ? fillText(t, 'picker.tip.ratio', { ratio: ratioText(g.ratio) }) : '',
+        ]
+        if (g.meta) {
+          const metrics = []
+          if (g.meta.rating && g.meta.rating.count > 0) {
+            metrics.push(fillText(t, 'picker.metric.rating', { avg: Number(g.meta.rating.avg || 0).toFixed(1), count: g.meta.rating.count }))
+          }
+          const avail = g.meta.recommendation && g.meta.recommendation.availability != null
+            ? g.meta.recommendation.availability
+            : (g.meta.service && g.meta.service.probes24h > 0 ? Math.round(g.meta.service.availability24h * 100) : null)
+          if (avail !== null) metrics.push(fillText(t, 'picker.metric.avail', { pct: avail }))
+          const lat = g.meta.recommendation && g.meta.recommendation.latencyMs != null
+            ? g.meta.recommendation.latencyMs
+            : (g.meta.service && g.meta.service.avgLatencyMs > 0 ? g.meta.service.avgLatencyMs : null)
+          if (lat !== null) metrics.push(fillText(t, 'picker.metric.latency', { ms: lat }))
+          if (g.meta.recommendation && g.meta.recommendation.cacheHitRate != null) {
+            metrics.push(fillText(t, 'picker.metric.cache', { pct: g.meta.recommendation.cacheHitRate }))
+          }
+          if (metrics.length > 0) lines.push(metrics.join(' · '))
+          if (g.meta.recommendation && g.meta.recommendation.labels && g.meta.recommendation.labels.length > 0) {
+            lines.push(g.meta.recommendation.labels.map((lb) => recLabel(t, lb)).join(' · '))
+          }
+          if (g.anomalyFlags.length > 0) {
+            lines.push(fillText(t, 'picker.anomaly.banner', { flags: g.anomalyFlags.map((f) => anomalyLabel(t, f)).join(' / ') }))
+          }
+          if (g.accessRestriction) {
+            const nextStr = formatOpenTime(g.nextOpenAt)
+            lines.push(nextStr ? fillText(t, 'picker.closed.banner', { time: nextStr }) : t('picker.closed.bannerNoTime'))
+          }
+          if (g.description && g.description !== g.name) lines.push(g.description)
+        }
+        return lines.filter(Boolean).join('\n')
+      }
+
+      const shownEvidence = React.useMemo(() => {
+        if (!shownGroup || !shownGroup.meta) return []
+        const m = shownGroup.meta
+        const parts = []
+        if (m.rating && m.rating.count > 0) {
+          parts.push(fillText(t, 'picker.metric.rating', { avg: Number(m.rating.avg || 0).toFixed(1), count: m.rating.count }))
+        }
+        const avail = m.recommendation && m.recommendation.availability != null
+          ? m.recommendation.availability
+          : (m.service && m.service.probes24h > 0 ? Math.round(m.service.availability24h * 100) : null)
+        if (avail !== null) parts.push(fillText(t, 'picker.metric.avail', { pct: avail }))
+        const lat = m.recommendation && m.recommendation.latencyMs != null
+          ? m.recommendation.latencyMs
+          : (m.service && m.service.avgLatencyMs > 0 ? m.service.avgLatencyMs : null)
+        if (lat !== null) parts.push(fillText(t, 'picker.metric.latency', { ms: lat }))
+        if (m.recommendation && m.recommendation.cacheHitRate != null) {
+          parts.push(fillText(t, 'picker.metric.cache', { pct: m.recommendation.cacheHitRate }))
+        }
+        if (m.recommendation && Array.isArray(m.recommendation.labels)) {
+          for (const lb of m.recommendation.labels) parts.push(recLabel(t, lb))
+        }
+        return parts
+      }, [shownGroup, t])
+
       const loading = state.status === 'loading'
       const label = currentModel
-        ? (currentModel.name || currentModel.id)
+        ? (localized(currentModel.name) || currentModel.id)
         : loading ? t('picker.loading') : t('picker.choose')
       const triggerTitle = currentModel
         ? `${currentGroup.name}${currentGroup.ratio ? RATIO_MARK + ratioText(currentGroup.ratio) : ''} · ${label}${effortName ? ' · ' + effortName : ''}`
@@ -2081,6 +3179,8 @@ window.__ModuleLoader__.load({
       const groupIndex = groups.indexOf(shownGroup)
       const optionId = (m) => id + '-model-' + groupIndex + '-' + shownGroup.models.indexOf(m)
       const activeModel = shownModels[hl]
+      const shownClosedTime = shownGroup && shownGroup.accessRestriction ? formatOpenTime(shownGroup.nextOpenAt) : ''
+      const shownHighRisk = !!(shownGroup && shownGroup.anomalyFlags.some((f) => HIGH_RISK_ANOMALIES.has(f)))
 
       rowRefs.current = []
       const menu = open && pos ? createPortal(h('div', {
@@ -2101,6 +3201,39 @@ window.__ModuleLoader__.load({
           value: query,
           onChange: (e) => { setQuery(e.target.value); setHl(0) },
         }),
+        hasRichMeta ? h('div', { className: 'pxm-toolbar' },
+          h('div', { className: 'pxm-tgroup' },
+            h('button', {
+              type: 'button',
+              className: 'pxm-pill' + (filterMode === 'all' ? ' on' : ''),
+              onClick: () => { setFilterMode('all'); setHl(0) },
+            }, t('picker.filter.all')),
+            h('button', {
+              type: 'button',
+              className: 'pxm-pill' + (filterMode === 'fav' ? ' on' : ''),
+              onClick: () => { setFilterMode('fav'); setHl(0) },
+            }, h(StarIcon, { size: 11, filled: filterMode === 'fav' || favCount > 0 }), t('picker.filter.fav') + (favCount > 0 ? ' ' + favCount : '')),
+            h('button', {
+              type: 'button',
+              className: 'pxm-pill' + (filterMode === 'rec' ? ' on' : ''),
+              onClick: () => { setFilterMode('rec'); setHl(0) },
+            }, t('picker.filter.rec'))),
+          h('div', { className: 'pxm-tgroup' },
+            h('button', {
+              type: 'button',
+              className: 'pxm-pill' + (sortMode === 'default' ? ' on' : ''),
+              onClick: () => setSortMode('default'),
+            }, t('picker.sort.default')),
+            h('button', {
+              type: 'button',
+              className: 'pxm-pill' + (sortMode === 'rec' ? ' on' : ''),
+              onClick: () => setSortMode('rec'),
+            }, t('picker.sort.rec')),
+            h('button', {
+              type: 'button',
+              className: 'pxm-pill' + (sortMode === 'ratio' ? ' on' : ''),
+              onClick: () => setSortMode('ratio'),
+            }, t('picker.sort.ratio')))) : null,
         error ? h('div', { className: 'pxm-warn' }, h('span', null, error)) : null,
         state.error ? h('div', { className: 'pxm-warn' },
           h('span', null, fillText(t, 'picker.catalogFailed', { reason: state.error })),
@@ -2113,23 +3246,40 @@ window.__ModuleLoader__.load({
             h('div', { className: 'pxm-heading' }, t('picker.groups')),
             visibleGroups.length === 0
               ? h('div', { className: 'pxm-note' }, loading ? t('picker.refreshing') : (groups.length ? t('picker.noMatch') : t('picker.empty')))
-              : visibleGroups.map((g) => h('button', {
-                key: g.id,
-                type: 'button',
-                role: 'option',
-                'aria-selected': g === shownGroup,
-                className: 'pxm-row' + (g === shownGroup ? ' active' : ''),
-                title: [g.name,
-                  g.key ? fillText(t, 'picker.tip.id', { id: g.key }) : '',
-                  g.ratio ? fillText(t, 'picker.tip.ratio', { ratio: ratioText(g.ratio) }) : ''].filter(Boolean).join('\n'),
-                onClick: () => { setActiveGroup(g.id); setHl(0); searchRef.current && searchRef.current.focus() },
-              },
-                h('span', { className: 'pxm-gtext' },
-                  h('span', { className: 'pxm-name' }, g.name),
-                  g.key && g.key !== g.name ? h('span', { className: 'pxm-gid' }, fillText(t, 'picker.groupId', { id: g.key })) : null),
-                current && current.provider === g.id ? h('span', { className: 'pxm-dot', title: t('picker.currentGroup') }) : null,
-                g.ratio ? h('span', { className: 'pxm-ratio ' + ratioTone(g.ratio) }, '×' + ratioText(g.ratio)) : null,
-              ))),
+              : visibleGroups.map((g) => {
+                const isClosed = !!g.accessRestriction
+                const openTime = isClosed ? formatOpenTime(g.nextOpenAt) : ''
+                const highRisk = g.anomalyFlags.some((f) => HIGH_RISK_ANOMALIES.has(f))
+                return h('button', {
+                  key: g.id,
+                  type: 'button',
+                  role: 'option',
+                  'aria-selected': g === shownGroup,
+                  className: 'pxm-row' + (g === shownGroup ? ' active' : '') + (isClosed ? ' closed' : ''),
+                  title: groupTooltip(g),
+                  onClick: () => { setActiveGroup(g.id); setHl(0); searchRef.current && searchRef.current.focus() },
+                },
+                  g.isRoom ? h('span', {
+                    role: 'button',
+                    tabIndex: 0,
+                    className: 'pxm-star' + (g.isFavorited ? ' on' : ''),
+                    title: g.isFavorited ? t('picker.fav.remove') : t('picker.fav.add'),
+                    'aria-label': g.isFavorited ? t('picker.fav.remove') : t('picker.fav.add'),
+                    onClick: (e) => toggleGroupFavorite(g, e),
+                    onKeyDown: (e) => { if (e.key === 'Enter' || e.key === ' ') toggleGroupFavorite(g, e) },
+                  }, h(StarIcon, { size: 12, filled: g.isFavorited })) : null,
+                  h('span', { className: 'pxm-gtext' },
+                    h('span', { className: 'pxm-ghead' },
+                      h('span', { className: 'pxm-name' }, g.name)),
+                    g.key && g.key !== g.name ? h('span', { className: 'pxm-gid' }, fillText(t, 'picker.groupId', { id: g.key })) : null,
+                    (g.recommended || g.anomalyFlags.length > 0 || isClosed) ? h('span', { className: 'pxm-tags' },
+                      g.recommended ? h('span', { className: 'pxm-tag rec' }, t('picker.badge.rec')) : null,
+                      g.anomalyFlags.length > 0 ? h('span', { className: 'pxm-tag ' + (highRisk ? 'danger' : 'warn') }, t('picker.badge.alert')) : null,
+                      isClosed ? h('span', { className: 'pxm-tag closed' }, openTime ? fillText(t, 'picker.closed.next', { time: openTime }) : t('picker.badge.closed')) : null) : null),
+                  current && current.provider === g.id ? h('span', { className: 'pxm-dot', title: t('picker.currentGroup') }) : null,
+                  g.ratio ? h('span', { className: 'pxm-ratio ' + ratioTone(g.ratio) }, '×' + ratioText(g.ratio)) : null,
+                )
+              })),
           h('div', { id: listId, className: 'pxm-col pxm-right', role: 'listbox', 'aria-label': t('picker.models') },
             h('div', { className: 'pxm-heading' },
               shownGroup
@@ -2137,11 +3287,24 @@ window.__ModuleLoader__.load({
                   shownGroup.key && shownGroup.key !== shownGroup.name ? fillText(t, 'picker.head.id', { id: shownGroup.key }) : '',
                   shownGroup.ratio ? fillText(t, 'picker.head.ratio', { ratio: ratioText(shownGroup.ratio) }) : ''].filter(Boolean).join(' · ')
                 : t('picker.models')),
+            shownEvidence.length > 0 ? h('div', { className: 'pxm-subhead' }, shownEvidence.join(' · ')) : null,
+            shownGroup && shownGroup.accessRestriction ? h('div', { className: 'pxm-banner' },
+              h(AlertIcon, { size: 13 }),
+              h('span', null, shownClosedTime
+                ? fillText(t, 'picker.closed.banner', { time: shownClosedTime })
+                : t('picker.closed.bannerNoTime'))) : null,
+            shownGroup && shownGroup.anomalyFlags.length > 0 ? h('div', { className: 'pxm-banner' + (shownHighRisk ? ' danger' : '') },
+              h(AlertIcon, { size: 13 }),
+              h('span', null, fillText(t, 'picker.anomaly.banner', {
+                flags: shownGroup.anomalyFlags.map((f) => anomalyLabel(t, f)).join(' / '),
+              }))) : null,
             loading && shownModels.length === 0 ? h('div', { className: 'pxm-note' }, t('picker.refreshing')) : null,
             !loading && shownGroup && shownModels.length === 0 ? h('div', { className: 'pxm-note' }, t('picker.groupEmpty')) : null,
             shownModels.map((m, i) => {
               const selected = current && shownGroup && current.provider === shownGroup.id && current.model === m.id
               const pending = state.pending && shownGroup && state.pending.provider === shownGroup.id && state.pending.model === m.id
+              const modelName = localized(m.name) || m.id
+              const badgeText = m.badge && m.badge.text ? localized(m.badge.text) : ''
               return h('button', {
                 key: m.id,
                 id: optionId(m),
@@ -2150,12 +3313,13 @@ window.__ModuleLoader__.load({
                 role: 'option',
                 'aria-selected': !!selected,
                 disabled: busy,
-                title: m.description ? `${m.name || m.id}\n${m.description}` : (m.name || m.id),
+                title: m.description ? `${modelName}\n${m.description}` : modelName,
                 className: 'pxm-row' + (i === hl ? ' hl' : ''),
                 onMouseMove: () => { if (hl !== i) setHl(i) },
                 onClick: () => chooseModel(shownGroup, m),
               },
-                h('span', { className: 'pxm-name' }, m.name || m.id),
+                h('span', { className: 'pxm-name' }, modelName),
+                badgeText ? h('span', { className: 'pxm-model-badge' }, badgeText) : null,
                 pending ? h('span', { className: 'pxm-note', style: { padding: 0 } }, t('picker.switching')) : selected ? h(SmallCheck) : null,
               )
             }),
@@ -2171,7 +3335,7 @@ window.__ModuleLoader__.load({
               key: lv.id, type: 'button', disabled: busy,
               className: 'pxm-chip' + (effort === lv.id ? ' on' : ''),
               onClick: () => chooseEffort(lv.id),
-            }, lv.name || lv.id)))
+            }, localized(lv.name) || lv.id)))
           : null,
       ), document.body) : null
 
@@ -2203,6 +3367,15 @@ window.__ModuleLoader__.load({
       ctx.effect(installStyles, 'pixel-api: styles')
       ctx.effect(installSplitStyles, 'pixel-api: model picker styles')
       const t = ctx.locale.bind(NS)
+      const resolveText = (text) => {
+        if (typeof text === 'string') return text
+        if (ctx.locale && typeof ctx.locale.resolveText === 'function') return ctx.locale.resolveText(text)
+        if (text && typeof text === 'object') {
+          const isEn = t('action.cancel') === 'Cancel'
+          return (isEn ? (text.en || text.zh) : (text.zh || text.en)) || Object.values(text)[0] || ''
+        }
+        return ''
+      }
       const injected = () => {
         const call = async (fn) => {
           const res = await fn()
@@ -2237,6 +3410,8 @@ window.__ModuleLoader__.load({
       // if this component ever crashes the renderer retires it and the
       // shipped picker takes the seat back. Data and selection go through
       // the same per-session ModelDirectory the shipped picker and /model use.
+      // Note: do NOT re-declare `children` (the shipped registration already
+      // claims conversation.input.model.{label,options,pane} in DSH 0.3.0).
       ctx.inject(['modelDirectories', 'sessions'], (scope) => {
         scope.slots.inject('conversation.input.model', () => scope.slots.register({
           name: 'conversation.input.model',
@@ -2244,13 +3419,17 @@ window.__ModuleLoader__.load({
           // same priority are rejected. Shipped seat uses the default 0.
           priority: -20,
           inject: (sessionId) => {
-            const available = scope.sessions.subagentAddress(sessionId) === undefined
+            const addr = scope.sessions.subagentAddress(sessionId)
+            // Matches DSH 0.3.0 modelSelectable: top-level sessions and
+            // continuable subagents can pick models.
+            const available = addr === undefined || addr.mode === 'continuable'
             const directory = scope.modelDirectories.directoryFor(sessionId)
             return {
               available,
               directory: directory.store,
               load: () => { if (available) directory.load().catch(() => {}) },
               select: (selection) => available ? directory.select(selection) : Promise.resolve(undefined),
+              resolveText,
               tp: t,
             }
           },

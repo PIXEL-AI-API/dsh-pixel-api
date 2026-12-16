@@ -15,7 +15,8 @@
 //     node test/check-context.mjs [out-file]
 //
 // Exits 1 when a check fails.
-import { createHash } from 'node:crypto'
+import { constants as cryptoConstants, createDecipheriv, createHash, generateKeyPairSync, privateDecrypt } from 'node:crypto'
+import { EventEmitter } from 'node:events'
 import { writeFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
@@ -200,6 +201,9 @@ const verifyReply = (init) => {
 // The group list, switched per case; a set gate holds its answer until opened.
 const DEFAULT_GROUPS = { 'room-1024': { is_room: true, room_name: 'Room 1024', ratio: 0.5, kind: 'pool' }, default: { ratio: 1 } }
 let siteGroups = DEFAULT_GROUPS
+let sitePricing = null
+let siteStatusData = { quota_per_unit: 500000, quota_display_type: 'USD' }
+let siteExtraHandler = null
 let groupsGate
 let redirectViolations = 0
 // Every /api/* request, whether it carried an abort signal (index.js bounds
@@ -213,9 +217,17 @@ globalThis.fetch = async (url, init = {}) => {
   if (target.pathname.startsWith('/api/')) {
     apiCalls.push({
       path: target.pathname,
+      search: target.search,
+      method: (init.method ?? 'GET').toUpperCase(),
       signalled: init.signal instanceof AbortSignal,
       authorization: new Headers(init.headers ?? {}).get('authorization'),
+      captchaToken: new Headers(init.headers ?? {}).get('x-local-captcha-token'),
+      body: init.body,
     })
+  }
+  if (siteExtraHandler) {
+    const handled = await siteExtraHandler(target, init)
+    if (handled !== undefined) return handled
   }
   switch (target.pathname) {
     case '/api/user/auth/refresh':
@@ -230,7 +242,7 @@ globalThis.fetch = async (url, init = {}) => {
       if (groupsGate !== undefined) await groupsGate
       return json({ success: true, data: siteGroups })
     case '/api/pricing':
-      return json({
+      return json(sitePricing ?? {
         success: true,
         data: [
           { model_name: 'gemini-4-hydrogen', enable_groups: ['room-1024'] },
@@ -239,7 +251,7 @@ globalThis.fetch = async (url, init = {}) => {
         ],
       })
     case '/api/status':
-      return json({ success: true, data: { quota_per_unit: 500000, quota_display_type: 'USD' } })
+      return json({ success: true, data: siteStatusData })
     case '/api/user/self':
       return json({ success: true, data: { id: 7, username: 'tester', quota: 500000, used_quota: 1000, request_count: 3, group: 'default' } })
     case '/pg/chat/completions': {
@@ -271,14 +283,26 @@ let refusedWrites = 0
 // a check can fire them the way the host's events do. `attachments: false`
 // mounts no attachment service; a ref in `failingWrites` makes the credential
 // store refuse to set it.
-const fakeCtxFor = ({ runtime, credentials, warnings, registered, edit = async () => {}, listeners, attachments = true, failingWrites }) => ({
+const fakeCtxFor = ({ runtime, credentials, warnings, registered, edit = async () => {}, listeners, attachments = true, failingWrites, webRoutes, adapters }) => ({
   logger: { warn: (...parts) => warnings.push(parts.map(String).join(' ')), info() {}, debug() {}, error() {} },
   effect(fn) { fn(); return () => {} },
   on(name, listener) {
     listeners?.set(name, [...(listeners.get(name) ?? []), listener])
     return () => {}
   },
-  inject() {},
+  inject(services, fn) {
+    if (webRoutes && Array.isArray(services) && services.includes('webServer')) {
+      fn({
+        effect(cb) { cb(); return () => {} },
+        webServer: {
+          register(route) {
+            webRoutes.set(route.path, route)
+            return () => webRoutes.delete(route.path)
+          },
+        },
+      })
+    }
+  },
   get(name) {
     if (name === 'credentials') {
       return {
@@ -302,6 +326,7 @@ const fakeCtxFor = ({ runtime, credentials, warnings, registered, edit = async (
   llm: {
     registerAdapter(ids, adapter) {
       registered.push(ids)
+      adapters?.push(adapter)
       return runtime.registerAdapter(ids, adapter)
     },
   },
@@ -466,6 +491,36 @@ const httpCases = [
     siteError('model_price_changed', 'new_api_error', '模型价格已上调，请到主站确认后继续使用'), { code: 'PRICE_CONFIRMATION_REQUIRED' }],
   ['403 access_denied -> ACCESS_DENIED, not AUTH', 403,
     siteError('access_denied', 'new_api_error', '该分组暂未开放'), { code: 'ACCESS_DENIED', status: 403 }],
+  ['400 invalid_encrypted_content -> INVALID_ENCRYPTED_CONTENT', 400,
+    siteError('invalid_encrypted_content', 'invalid_request_error', '加密推理内容无效，请新建会话重试'), { code: 'INVALID_ENCRYPTED_CONTENT', status: 400 }],
+  ['400 prompt_blocked -> CONTENT_REFUSED', 400,
+    siteError('prompt_blocked', 'invalid_request_error', '提示词被内容安全策略拦截'), { code: 'CONTENT_REFUSED', status: 400 }],
+  ['400 sensitive_words_detected -> CONTENT_REFUSED', 400,
+    siteError('sensitive_words_detected', 'new_api_error', '包含敏感词'), { code: 'CONTENT_REFUSED', status: 400 }],
+  ['400 request_rejected -> CONTENT_REFUSED', 400,
+    siteError('request_rejected', 'new_api_error', '请求被插件拒绝'), { code: 'CONTENT_REFUSED', status: 400 }],
+  ['400 response_rejected -> CONTENT_REFUSED', 400,
+    siteError('response_rejected', 'new_api_error', '回复被插件拒绝'), { code: 'CONTENT_REFUSED', status: 400 }],
+  ['403 local moderation content_policy_violation -> CONTENT_REFUSED, not ACCESS_DENIED', 403,
+    siteError('content_policy_violation', 'new_api_error', '内容审核未通过'), { code: 'CONTENT_REFUSED', status: 403 }],
+  ['503 moderation_unavailable -> SERVER', 503,
+    siteError('moderation_unavailable', 'new_api_error', '审核服务暂不可用'), { code: 'SERVER', status: 503 }],
+  ['503 moderation_invalid_result -> SERVER', 503,
+    siteError('moderation_invalid_result', 'new_api_error', '审核结果无效'), { code: 'SERVER', status: 503 }],
+  ['500 request_plugin_failed -> SERVER', 500,
+    siteError('request_plugin_failed', 'new_api_error', '请求插件执行失败'), { code: 'SERVER', status: 500 }],
+  ['403 moderation_unsupported_input -> UNSUPPORTED_CONTENT', 403,
+    siteError('moderation_unsupported_input', 'new_api_error', '审核不支持该输入类型'), { code: 'UNSUPPORTED_CONTENT', status: 403 }],
+  ['413 moderation_input_limit_exceeded -> INVALID_REQUEST', 413,
+    siteError('moderation_input_limit_exceeded', 'new_api_error', '审核输入超长'), { code: 'INVALID_REQUEST', status: 413 }],
+  ['404 model_not_found -> UNKNOWN_MODEL', 404,
+    siteError('model_not_found', 'new_api_error', '该分组未配置该模型'), { code: 'UNKNOWN_MODEL', status: 404 }],
+  ['503 model_not_found (channel pool exhausted) -> SERVER', 503,
+    siteError('model_not_found', 'new_api_error', '当前无可用渠道'), { code: 'SERVER', status: 503 }],
+  ['503 model_not_available -> SERVER', 503,
+    siteError('model_not_available', 'server_error', '上游模型暂不可用'), { code: 'SERVER', status: 503 }],
+  ['403 token_ratio_cap_exceeded -> ACCESS_DENIED', 403,
+    siteError('token_ratio_cap_exceeded', 'new_api_error', '超出令牌倍率上限'), { code: 'ACCESS_DENIED', status: 403 }],
 ]
 for (const [label, status, error, expected, headers] of httpCases) {
   const failure = finishOf(await run(httpError(status, error, headers)))?.failure
@@ -979,21 +1034,28 @@ check('claude: the tool-call turn between them is not marked',
   body.messages[2].role === 'assistant' && !JSON.stringify(body.messages[2]).includes('cache_control'), body.messages[2])
 check('claude: exactly two breakpoints in the request', marks(body) === 2, marks(body))
 
-// tools are declared but never marked (the site drops cache_control there).
+// tools: on Claude routes, the last tool carries cache_control (3 breakpoints
+// total: tools + system + trailing message); non-Claude tools stay unmarked.
 body = await bodyOf({ ...CLAUDE_ROUTE, model: 'claude-opus-5-5' }, [systemSays('sys'), userSays('hi')])
 check('claude: a plain user turn takes the second breakpoint',
   isDeepStrictEqual(body.messages.at(-1), { role: 'user', content: [cachedPart('hi')] }), body.messages.at(-1))
-const withTools = async (route) => {
+const withTools = async (route, tools = [
+  { name: 'read', description: 'read', parameters: { type: 'object', properties: {} } },
+  { name: 'write', description: 'write', parameters: { type: 'object', properties: {} } },
+]) => {
   const before = chatBodies.length
   chat = () => sse([choice({ content: 'ok' }), choice({}, 'stop'), usage, '[DONE]'])
-  for await (const _ of llm.stream({ ...route, messages: [systemSays('sys'), userSays('hi')],
-    tools: [{ name: 'read', description: 'read', parameters: { type: 'object', properties: {} } }] })) void _
+  for await (const _ of llm.stream({ ...route, messages: [systemSays('sys'), userSays('hi')], tools })) void _
   return chatBodies.length > before ? chatBodies.at(-1) : undefined
 }
 body = await withTools(CLAUDE_ROUTE)
-check('claude: tools are declared but carry no cache_control (still two breakpoints)',
-  Array.isArray(body.tools) && body.tools.length === 1 && marks(body) === 2
-  && !JSON.stringify(body.tools).includes('cache_control'), { tools: body.tools, marks: marks(body) })
+check('claude: last tool gets cache_control (3 breakpoints total), earlier tools stay unmarked',
+  Array.isArray(body.tools) && body.tools.length === 2 && marks(body) === 3
+  && !('cache_control' in body.tools[0])
+  && isDeepStrictEqual(body.tools[1].cache_control, EPHEMERAL), { tools: body.tools, marks: marks(body) })
+const nonClaudeTools = await withTools(GEMINI_ROUTE)
+check('non-claude: tools carry no cache_control',
+  Array.isArray(nonClaudeTools.tools) && !JSON.stringify(nonClaudeTools.tools).includes('cache_control'), nonClaudeTools.tools)
 
 // An image-only last user message has an empty text part: skip it and mark the
 // message before it instead.
@@ -1056,6 +1118,10 @@ check('clamped by code point, not UTF-16 unit', Array.from(keyed.prompt_cache_ke
   && keyed.prompt_cache_key === '😀'.repeat(64), Array.from(keyed.prompt_cache_key ?? '').length)
 keyed = await bodyWith(GPT_ROUTE, undefined)
 check('gpt model without a session id: no prompt_cache_key', !('prompt_cache_key' in keyed), keyed)
+for (const model of ['chatgpt-4o-latest', 'codex-mini-latest', 'o3', 'o4-mini', 'computer-use-preview', 'grok-3', 'openai/gpt-5']) {
+  keyed = await bodyWith({ ...GPT_ROUTE, model }, 'sess-affinity-1')
+  check(`affinity family (${model}): sends prompt_cache_key`, keyed.prompt_cache_key === 'sess-affinity-1', keyed.prompt_cache_key)
+}
 for (const [label, route] of [
   ['gemini', GEMINI_ROUTE],
   ['claude', { provider: 'pixel/default', model: 'claude-opus-5-5' }],
@@ -1129,11 +1195,13 @@ const drain = () => new Promise((r) => realSetTimeout(r, 0))
 // reload); `attachments` and `failingWrites` as for fakeCtxFor, the latter
 // kept as a Set a check can change. The credential store here fires no events
 // of its own: `emit` runs the handlers the plugin registered for one host event.
-const bootInstance = async (refreshCookie, { password, config: stored = {}, attachments = true, failingWrites = [] } = {}) => {
+const bootInstance = async (refreshCookie, { password, config: stored = {}, attachments = true, failingWrites = [], withBridge = false } = {}) => {
   const instanceApp = new Context()
   await instanceApp.plugin(LlmRuntime)
   const instanceConfig = plugin.Config({ username: 'tester', ...stored })
   const listeners = new Map()
+  const webRoutes = withBridge ? new Map() : undefined
+  const adapters = []
   const instance = {
     app: instanceApp,
     llm: instanceApp.get('llm'),
@@ -1145,19 +1213,67 @@ const bootInstance = async (refreshCookie, { password, config: stored = {}, atta
     failingWrites: new Set(failingWrites),
     warnings: [],
     registered: [],
+    adapters,
+    webRoutes,
     statuses: [],
     status: () => instance.statuses.at(-1),
     emit: (name, ...args) => {
       for (const listener of listeners.get(name) ?? []) listener(...args)
     },
+    async callBridge(method, pathAndQuery, bodyObj, extraHeaders = {}) {
+      const url = new URL(pathAndQuery, 'http://127.0.0.1:8765')
+      const route = webRoutes?.get(url.pathname)
+      if (!route) throw new Error(`no bridge route ${url.pathname}`)
+      const req = new EventEmitter()
+      req.method = method
+      req.url = url.pathname + url.search
+      req.headers = {
+        host: '127.0.0.1:8765',
+        ...(bodyObj !== undefined ? { 'content-type': 'application/json', 'x-requested-with': 'pixel-api' } : {}),
+        ...extraHeaders,
+      }
+      let statusCode = 200
+      const resHeaders = {}
+      let rawOut = ''
+      let resolved
+      const done = new Promise((r) => { resolved = r })
+      const res = {
+        headersSent: false,
+        setHeader(k, v) { resHeaders[String(k).toLowerCase()] = v },
+        writeHead(code, hdrs) {
+          statusCode = code
+          if (hdrs) for (const [k, v] of Object.entries(hdrs)) resHeaders[String(k).toLowerCase()] = v
+          res.headersSent = true
+        },
+        end(chunk) {
+          if (chunk) rawOut += Buffer.isBuffer(chunk) ? chunk.toString('utf8') : String(chunk)
+          res.headersSent = true
+          resolved()
+        },
+      }
+      const p = route.handler(req, res)
+      if (bodyObj !== undefined) {
+        queueMicrotask(() => {
+          const text = typeof bodyObj === 'string' ? bodyObj : JSON.stringify(bodyObj)
+          req.emit('data', Buffer.from(text, 'utf8'))
+          req.emit('end')
+        })
+      }
+      await Promise.all([p, done])
+      let parsed = null
+      try { parsed = JSON.parse(rawOut) } catch {}
+      return { status: statusCode, headers: resHeaders, body: parsed, raw: rawOut }
+    },
   }
   // The host commits each status write into the config cell, the copy the
   // plugin compares its next write against.
   const edit = async (entry, change) => {
-    const { auth } = change({})
-    if (auth === undefined) return
-    instance.statuses.push(auth)
-    instanceConfig.auth[WRITE](auth)
+    const patch = change({})
+    if (patch.username !== undefined) instanceConfig.username[WRITE](patch.username)
+    if (patch.auth !== undefined) {
+      instance.statuses.push(patch.auth)
+      instanceConfig.auth[WRITE](patch.auth)
+    }
   }
   plugin.apply(fakeCtxFor({
     runtime: instance.llm,
@@ -1168,6 +1284,8 @@ const bootInstance = async (refreshCookie, { password, config: stored = {}, atta
     listeners,
     attachments,
     failingWrites: instance.failingWrites,
+    webRoutes,
+    adapters,
   }), instanceConfig)
   return instance
 }
@@ -1636,6 +1754,396 @@ const chunksB = await streamB
 check('two requests turned down with the same token: one refresh, and both go through',
   refreshCalls() - refreshesAtPair === 1 && finishOf(chunksA)?.kind === 'stop' && finishOf(chunksB)?.kind === 'stop',
   { refreshes: refreshCalls() - refreshesAtPair, a: finishOf(chunksA), b: finishOf(chunksB) })
+
+// ---------------------------------------------------------------------------
+// Harness 0.3.0: developer role, imageRequestTarget, prepareCall.
+log('Harness 0.3.0 compatibility (developer role, imageRequestTarget, prepareCall)')
+const devInst = await bootInstance('seed-refresh-v030')
+await until(() => devInst.status()?.state === 'ok' && devInst.adapters.length > 0)
+const devAdapter = devInst.adapters[0]
+
+// Direct adapter stream call with a DSH 0.3.0 `developer` message (the 0.2.2
+// LlmRuntime strips/rejects unknown roles before reaching the adapter, so
+// exercise the adapter directly as 0.3.0's LlmRuntime calls it).
+const runAdapter = async (messages, extra = {}) => {
+  const before = chatBodies.length
+  chat = () => sse([choice({ content: 'ok' }), choice({}, 'stop'), usage, '[DONE]'])
+  const collected = []
+  for await (const chunk of devAdapter.stream({ ...ROUTE, messages, ...extra })) collected.push(chunk)
+  return { wire: chatBodies.length > before ? chatBodies.at(-1).messages : [], chunks: collected }
+}
+let devSent = await runAdapter([
+  userSays('hi'),
+  { role: 'developer', content: [textBlock('use terse JSON'), { type: 'tool-addition', toolName: 'search' }, textBlock('no markdown')] },
+  { role: 'developer', content: [{ type: 'tool-removal', toolName: 'old' }] },
+  userSays('go'),
+])
+check('developer role: text blocks forwarded as role:system joined by blank line, tool-change blocks ignored, empty developer omitted',
+  isDeepStrictEqual(devSent.wire, [
+    { role: 'user', content: 'hi' },
+    { role: 'system', content: 'use terse JSON\n\nno markdown' },
+    { role: 'user', content: 'go' },
+  ]), devSent.wire)
+let devImgErr
+try {
+  await runAdapter([{ role: 'developer', content: [imageBlock('img-dev')] }])
+} catch (err) {
+  devImgErr = err
+}
+check('developer role with image -> UNSUPPORTED_CONTENT', devImgErr?.code === 'UNSUPPORTED_CONTENT', devImgErr?.code)
+
+const imgTgt = devAdapter.imageRequestTarget(ROUTE.provider, ROUTE.model, { width: 1920, height: 1080 })
+check('imageRequestTarget returns dual 0.2 (maxBytes) + 0.3 (maxImageBytes, imageTargetBytes) fields',
+  imgTgt.width > 0 && imgTgt.height > 0 && imgTgt.maxBytes === 1_500_000
+  && imgTgt.maxImageBytes === 1_500_000 && imgTgt.imageTargetBytes === 1_500_000, imgTgt)
+
+// prepareCall binds openaiReasoningReplay snapshot at preparation time.
+devInst.config.openaiReasoningReplay[WRITE](true)
+const prepared = await devAdapter.prepareCall(GPT_ROUTE.provider, GPT_ROUTE.model)
+check('prepareCall resolves model context window', prepared.model?.context?.contextWindow === 272000, prepared.model)
+devInst.config.openaiReasoningReplay[WRITE](false)
+const beforePrep = chatBodies.length
+chat = () => sse([choice({ content: 'ok' }), choice({}, 'stop'), usage, '[DONE]'])
+for await (const _ of prepared.stream({ ...GPT_ROUTE, messages: gptHistory(gptStored) })) void _
+check('prepareCall snapshot preserves openaiReasoningReplay=true even after later toggle off',
+  chatBodies.at(-1)?.messages.find((m) => m.role === 'assistant')?.extra_content?.openai?.new_api_openai_replay === 'openai-token',
+  chatBodies.length > beforePrep ? chatBodies.at(-1)?.messages : null)
+
+// ---------------------------------------------------------------------------
+// Pricing filtering (supported_endpoint_types) and model_order sorting.
+log('Pricing filtering and model_order sorting')
+sitePricing = {
+  success: true,
+  data: [
+    { model_name: 'dall-e-3', enable_groups: ['default'], supported_endpoint_types: ['image-generation'] },
+    { model_name: 'sora-2', enable_groups: ['default'], supported_endpoint_types: ['openai-video'] },
+    { model_name: 'text-embedding-3-large', enable_groups: ['default'], supported_endpoint_types: ['embeddings'] },
+    { model_name: 'bge-reranker', enable_groups: ['default'], supported_endpoint_types: ['jina-rerank'] },
+    { model_name: 'gpt-older', enable_groups: ['default'], supported_endpoint_types: ['openai'] },
+    { model_name: 'claude-sonnet-4', enable_groups: ['default'], supported_endpoint_types: ['anthropic'] },
+    { model_name: 'gemini-2.5-pro', enable_groups: ['default'], supported_endpoint_types: ['gemini'] },
+    { model_name: 'codex-1', enable_groups: ['default'], supported_endpoint_types: ['openai-response'] },
+    { model_name: 'legacy-no-endpoints', enable_groups: ['default'] },
+  ],
+  model_order: {
+    recommended: ['claude-sonnet-4', 'gemini-2.5-pro'],
+    requests: ['codex-1', 'claude-sonnet-4'],
+  },
+}
+const filteredInst = await bootInstance('seed-refresh-pricing')
+await until(() => filteredInst.status()?.state === 'ok' && filteredInst.registered.length > 0)
+const listedModels = (await filteredInst.llm.listModels('pixel/default')).map((m) => m.id)
+check('non-chat endpoints filtered out; chat models sorted by model_order (recommended -> requests -> original)',
+  isDeepStrictEqual(listedModels, ['claude-sonnet-4', 'gemini-2.5-pro', 'codex-1', 'gpt-older', 'legacy-no-endpoints']),
+  listedModels)
+check('auth.models counts only kept chat models', filteredInst.status()?.models === 5, filteredInst.status()?.models)
+sitePricing = null
+
+// ---------------------------------------------------------------------------
+// Hardened login: RSA encryption (legacy + v2 hybrid), LocalCaptcha PoW + slider,
+// 429 Retry-After, and 2FA methods validation.
+log('Hardened login (RSA encryption, LocalCaptcha, 429 Retry-After, 2FA methods)')
+const { publicKey: testPubKey, privateKey: testPrivKey } = generateKeyPairSync('rsa', {
+  modulusLength: 2048,
+  publicKeyEncoding: { type: 'spki', format: 'pem' },
+  privateKeyEncoding: { type: 'pkcs8', format: 'pem' },
+})
+const testKid = '0123456789abcdef0123456789abcdef'
+const decryptSubmitted = (enc, kid) => {
+  if (enc.startsWith('v2.')) {
+    const [, wrappedB64, nonceB64, ctTagB64] = enc.split('.')
+    const secret = privateDecrypt({
+      key: testPrivKey,
+      padding: cryptoConstants.RSA_PKCS1_OAEP_PADDING,
+      oaepHash: 'sha256',
+      oaepLabel: Buffer.from('password-v2', 'utf8'),
+    }, Buffer.from(wrappedB64, 'base64'))
+    const nonce = Buffer.from(nonceB64, 'base64')
+    const ctAndTag = Buffer.from(ctTagB64, 'base64')
+    const ct = ctAndTag.subarray(0, ctAndTag.length - 16)
+    const tag = ctAndTag.subarray(ctAndTag.length - 16)
+    const decipher = createDecipheriv('aes-256-gcm', secret, nonce)
+    decipher.setAAD(Buffer.from(`password-v2:${kid}`, 'utf8'))
+    decipher.setAuthTag(tag)
+    return Buffer.concat([decipher.update(ct), decipher.final()]).toString('utf8')
+  }
+  return privateDecrypt({
+    key: testPrivKey,
+    padding: cryptoConstants.RSA_PKCS1_OAEP_PADDING,
+    oaepHash: 'sha256',
+  }, Buffer.from(enc, 'base64')).toString('utf8')
+}
+
+// 1) RSA short password + LocalCaptcha PoW
+let lastLoginBody = null
+let lastLoginCaptcha = null
+let issuedCaptchaSalt = 'salt-pow-1'
+let issuedCaptchaMode = 'pow'
+let verifyCaptchaReceived = null
+siteStatusData = {
+  quota_per_unit: 500000, quota_display_type: 'USD',
+  password_login_encryption_enabled: true,
+  local_captcha_enabled: true,
+  local_captcha_login_enabled: true,
+  sms_verification: true,
+  sms_send_interval: 60,
+  sms_code_length: 6,
+}
+siteExtraHandler = async (target, init) => {
+  if (target.pathname === '/api/user/login/encryption-key') {
+    return json({ success: true, data: { enabled: true, kid: testKid, public_key: testPubKey } })
+  }
+  if (target.pathname === '/api/captcha/challenge') {
+    const req = JSON.parse(init.body)
+    return json({
+      success: true,
+      data: issuedCaptchaMode === 'slider'
+        ? {
+          challenge_id: 'ch-slider-1', mode: 'slider', scene: req.scene, salt: issuedCaptchaSalt,
+          difficulty: 6, expires_in: 120, bg_image: 'data:image/png;base64,AA==', piece_image: 'data:image/png;base64,BB==',
+          piece_y: 42, bg_width: 320, bg_height: 160, piece_size: 60,
+        }
+        : { challenge_id: 'ch-pow-1', mode: 'pow', scene: req.scene, salt: issuedCaptchaSalt, difficulty: 6, expires_in: 90 },
+    })
+  }
+  if (target.pathname === '/api/captcha/verify') {
+    verifyCaptchaReceived = JSON.parse(init.body)
+    const digest = createHash('sha256').update(`${issuedCaptchaSalt}:${verifyCaptchaReceived.nonce}`).digest()
+    const validPow = (digest[0] >> 2) === 0
+    if (!validPow) return json({ success: false, code: 'LOCAL_CAPTCHA_VERIFY_FAILED', message: 'bad pow' })
+    return json({ success: true, data: { token: 'cap-token-verified', expires_in: 120 } })
+  }
+  if (target.pathname === '/api/user/login') {
+    lastLoginBody = JSON.parse(init.body)
+    lastLoginCaptcha = new Headers(init.headers ?? {}).get('x-local-captcha-token')
+    if (!lastLoginCaptcha) return json({ success: false, code: 'LOCAL_CAPTCHA_REQUIRED', message: 'captcha required' })
+    return rotatedBundle()
+  }
+  return undefined
+}
+const rsaShortInst = await bootInstance(undefined, { password: 'short-secret-password' })
+await until(() => rsaShortInst.status()?.state === 'ok')
+check('RSA short password + PoW: signed in, plaintext omitted, ciphertext decrypts identically, X-Local-Captcha-Token sent',
+  rsaShortInst.status()?.state === 'ok'
+  && !('password' in lastLoginBody)
+  && lastLoginBody.encryption_key_id === testKid
+  && !lastLoginBody.password_encrypted.startsWith('v2.')
+  && decryptSubmitted(lastLoginBody.password_encrypted, lastLoginBody.encryption_key_id) === 'short-secret-password'
+  && lastLoginCaptcha === 'cap-token-verified',
+  { body: lastLoginBody, captcha: lastLoginCaptcha })
+
+// 2) RSA v2 hybrid envelope for long Unicode password (>190 UTF-8 bytes)
+const longUnicodePw = '密码🔐'.repeat(40) // > 400 UTF-8 bytes
+const rsaLongInst = await bootInstance(undefined, { password: longUnicodePw })
+await until(() => rsaLongInst.status()?.state === 'ok')
+check('RSA v2 hybrid envelope: long Unicode password encrypts as v2.* and decrypts verbatim',
+  rsaLongInst.status()?.state === 'ok'
+  && lastLoginBody.password_encrypted.startsWith('v2.')
+  && decryptSubmitted(lastLoginBody.password_encrypted, lastLoginBody.encryption_key_id) === longUnicodePw,
+  { prefix: lastLoginBody?.password_encrypted?.slice(0, 10) })
+
+// 3) LocalCaptcha slider escalation -> NOT auto-solved, exposed via bridge, verified by user drag
+issuedCaptchaMode = 'slider'
+verifyCaptchaReceived = null
+const sliderInst = await bootInstance(undefined, { password: 'pw-slider', withBridge: true })
+await until(() => sliderInst.status()?.state === 'error')
+check('LocalCaptcha slider escalation: not auto-solved, prompts user to complete slider',
+  sliderInst.status()?.message.includes('滑块') && verifyCaptchaReceived === null,
+  { status: sliderInst.status(), verifyCaptchaReceived })
+const sliderMeta = await sliderInst.callBridge('GET', '/__pixel_api/meta')
+check('bridge /meta surfaces pendingSlider challenge for the user UI',
+  sliderMeta.status === 200 && sliderMeta.body?.data?.pendingSlider?.challengeId === 'ch-slider-1',
+  sliderMeta.body?.data?.pendingSlider)
+const sliderVerify = await sliderInst.callBridge('POST', '/__pixel_api/action', {
+  action: 'captcha-verify',
+  challengeId: 'ch-slider-1',
+  sliderX: 148,
+  track: [{ x: 0, y: 0, t: 0 }, { x: 40, y: 1, t: 90 }, { x: 95, y: 0, t: 180 }, { x: 130, y: -1, t: 260 }, { x: 148, y: 0, t: 320 }],
+})
+check('bridge captcha-verify computes PoW nonce alongside user slider_x/track and caches token',
+  sliderVerify.status === 200 && sliderVerify.body?.ok === true
+  && verifyCaptchaReceived?.slider_x === 148 && verifyCaptchaReceived?.track?.length === 5,
+  { res: sliderVerify.body, received: verifyCaptchaReceived })
+// Next login attempt consumes cached single-use token without triggering another slider.
+sliderInst.credentials.set('PIXEL_API_PASSWORD', 'pw-slider')
+sliderInst.emit('credentials/reference-updated', 'PIXEL_API_PASSWORD')
+await until(() => sliderInst.status()?.state === 'ok')
+check('subsequent password login consumes verified slider token and signs in',
+  sliderInst.status()?.state === 'ok' && lastLoginCaptcha === 'cap-token-verified', sliderInst.status())
+
+// 4) 429 LOGIN_RATE_LIMITED + Retry-After
+issuedCaptchaMode = 'pow'
+siteStatusData = { quota_per_unit: 500000, quota_display_type: 'USD' }
+siteExtraHandler = async (target) => {
+  if (target.pathname === '/api/user/login') {
+    return json({ success: false, code: 'LOGIN_RATE_LIMITED', retry_after: 120, message: 'Too many failed attempts.' }, 429, { 'retry-after': '120' })
+  }
+  return undefined
+}
+const rateLimitedLogin = await bootInstance(undefined, { password: 'pw-429' })
+await until(() => rateLimitedLogin.status()?.state === 'error')
+check('429 LOGIN_RATE_LIMITED surfaces server message and retry time',
+  rateLimitedLogin.status()?.message.includes('Too many failed attempts.') && rateLimitedLogin.status()?.message.includes('后再试'),
+  rateLimitedLogin.status())
+
+// 5) 2FA methods validation (Passkey-only, locked 2FA, available 2FA)
+let methodsPayload = [{ method: 'passkey', available: true }]
+siteExtraHandler = async (target) => {
+  if (target.pathname === '/api/user/login') {
+    return json({ success: true, data: { require_verification: true, flow_token: 'flow-m', expires_at: Math.floor(Date.now() / 1000) + 300, methods: methodsPayload } })
+  }
+  return undefined
+}
+const passkeyOnly = await bootInstance(undefined, { password: 'pw-pk' })
+await until(() => passkeyOnly.status()?.state === 'error')
+check('2FA methods with passkey only: refuses with Passkey hint instead of dead-end 2FA step',
+  passkeyOnly.status()?.state === 'error' && passkeyOnly.status()?.message.includes('Passkey'), passkeyOnly.status())
+
+methodsPayload = [{ method: '2fa', available: false, reason: '尝试过多已锁定' }]
+const locked2fa = await bootInstance(undefined, { password: 'pw-lock' })
+await until(() => locked2fa.status()?.state === 'error')
+check('2FA methods with unavailable 2fa: refuses with server reason',
+  locked2fa.status()?.state === 'error' && locked2fa.status()?.message.includes('尝试过多已锁定'), locked2fa.status())
+
+methodsPayload = [{ method: '2fa', available: true }, { method: 'passkey', available: true }]
+const ok2fa = await bootInstance(undefined, { password: 'pw-ok2fa' })
+await until(() => ok2fa.status()?.state === '2fa')
+check('2FA methods with available 2fa: enters 2fa step', ok2fa.status()?.state === '2fa', ok2fa.status())
+
+// ---------------------------------------------------------------------------
+// Local webServer bridge: CSRF guards, rich group meta, SMS send/login,
+// favorites, and pending price-change confirmation.
+log('Local bridge (CSRF guards, rich group meta, SMS login, favorites, price confirmation)')
+let pendingRatioItems = [{ group: 'room-1024', display_name: 'Room 1024', prev_ratio: 0.5, current_ratio: 0.8 }]
+let pendingModelItems = [{
+  channel_id: 9, group: 'room-1024', display_name: 'Room 1024', model: 'claude-opus-5-5',
+  tier_key: 'fast', tier_labels: { zh: '极速档', en: 'Fast' },
+  prev_price: 0.02, prev_price_unit: 'per_call', current_price: 0.05, current_price_unit: 'per_call',
+  unit_labels: { zh: '次', en: 'call' }, from_platform_default: true,
+}]
+let staleOnce = true
+let favCalls = []
+let smsCalls = []
+siteGroups = {
+  'room-1024': {
+    is_room: true, room_id: 1024, room_name: 'Room 1024', ratio: 0.5, kind: 'channel', scope: 'user',
+    provider: 'claude', description: 'High-stability room', is_favorited: true,
+    access_restriction: 'outside_schedule', next_open_at: Math.floor(Date.now() / 1000) + 3600,
+    anomaly_flags: ['cache_ineffective'],
+    rating: { avg_rating: 4.9, review_count: 25 },
+    service: { status: 'ok', probes_24h: 48, success_24h: 47, availability_24h: 0.98, avg_latency_ms: 420 },
+    recommendation: { rank: 1, eligible: true, pool: 'recommended', quality_lower_bound: 94, labels: ['sustained_stability', 'fast_response'], status: 'healthy', availability: 98, latency_ms: 410, cache_hit_rate: 89 },
+  },
+  default: { ratio: 1 },
+}
+siteStatusData = {
+  quota_per_unit: 500000, quota_display_type: 'CNY',
+  local_captcha_enabled: true, local_captcha_login_enabled: false,
+  sms_verification: true, sms_send_interval: 60, sms_code_length: 6,
+}
+siteExtraHandler = async (target, init) => {
+  if (target.pathname === '/api/captcha/challenge') {
+    const req = JSON.parse(init.body)
+    return json({ success: true, data: { challenge_id: 'ch-sms', mode: 'pow', scene: req.scene, salt: 'salt-sms', difficulty: 6, expires_in: 90 } })
+  }
+  if (target.pathname === '/api/captcha/verify') {
+    return json({ success: true, data: { token: 'sms-cap-token', expires_in: 120 } })
+  }
+  if (target.pathname === '/api/sms_verification') {
+    smsCalls.push({ method: init.method ?? 'GET', query: target.search, cap: new Headers(init.headers ?? {}).get('x-local-captcha-token') })
+    return json({ success: true, message: 'sent', data: null })
+  }
+  if (target.pathname === '/api/user/login/sms') {
+    const b = JSON.parse(init.body)
+    smsCalls.push({ path: target.pathname, phone: b.phone, code: b.code })
+    return rotatedBundle()
+  }
+  if (target.pathname === '/api/user/self/group-ratio-changes') {
+    return json({ success: true, data: { items: pendingRatioItems } })
+  }
+  if (target.pathname === '/api/user/self/group-ratio-changes/ack') {
+    const b = JSON.parse(init.body)
+    if (staleOnce) {
+      staleOnce = false
+      pendingRatioItems = [{ group: 'room-1024', display_name: 'Room 1024', prev_ratio: 0.5, current_ratio: 0.9 }]
+      return json({ success: false, code: 'GROUP_RATIO_CHANGE_STALE', message: '倍率已再次更新，请重新确认' })
+    }
+    pendingRatioItems = pendingRatioItems.filter((x) => x.group !== b.group)
+    return json({ success: true, data: null })
+  }
+  if (target.pathname === '/api/user/self/model-price-changes') {
+    return json({ success: true, data: { items: pendingModelItems } })
+  }
+  if (target.pathname === '/api/user/self/model-price-changes/ack') {
+    const b = JSON.parse(init.body)
+    pendingModelItems = pendingModelItems.filter((x) => !(x.group === b.group && x.model === b.model))
+    return json({ success: true, data: null })
+  }
+  if (target.pathname.startsWith('/api/room/listings/') && target.pathname.endsWith('/favorite')) {
+    favCalls.push({ method: init.method, path: target.pathname })
+    return json({ success: true, data: null })
+  }
+  return undefined
+}
+
+const bridgeInst = await bootInstance('seed-refresh-bridge', { withBridge: true })
+await until(() => bridgeInst.status()?.state === 'ok' && bridgeInst.registered.length > 0)
+
+// CSRF / Origin / Header guards
+const crossOrigin = await bridgeInst.callBridge('POST', '/__pixel_api/action', { action: 'refresh-prices' }, { origin: 'https://evil.example' })
+check('bridge rejects cross-origin POST with 403', crossOrigin.status === 403, crossOrigin.status)
+const noCustomHdr = await bridgeInst.callBridge('POST', '/__pixel_api/action', { action: 'refresh-prices' }, { 'x-requested-with': '' })
+check('bridge rejects POST without x-requested-with: pixel-api', noCustomHdr.status === 403, noCustomHdr.status)
+const badCt = await bridgeInst.callBridge('POST', '/__pixel_api/action', '{}', { 'content-type': 'text/plain' })
+check('bridge rejects non-JSON content-type with 415', badCt.status === 415, badCt.status)
+
+// Rich group meta + pending price changes in /__pixel_api/meta
+const metaRes = await bridgeInst.callBridge('GET', '/__pixel_api/meta?refreshSite=1&refreshPrices=1')
+const r1024 = metaRes.body?.data?.groups?.['pixel/room-1024']
+check('bridge /meta returns full group plaza metadata without storing it in config',
+  metaRes.status === 200 && r1024?.isFavorited === true && r1024?.recommendation?.pool === 'recommended'
+  && r1024?.anomalyFlags?.[0] === 'cache_ineffective' && r1024?.accessRestriction === 'outside_schedule'
+  && r1024?.rating?.avg === 4.9 && metaRes.body?.data?.site?.smsVerification === true,
+  r1024)
+check('bridge /meta loads pending group-ratio and model-price changes',
+  metaRes.body?.data?.priceChanges?.groupRatio?.length === 1 && metaRes.body?.data?.priceChanges?.modelPrice?.length === 1,
+  metaRes.body?.data?.priceChanges)
+
+// Favorite toggle
+const unfav = await bridgeInst.callBridge('POST', '/__pixel_api/action', { action: 'toggle-favorite', group: 'room-1024', favorite: false })
+const metaAfterUnfav = await bridgeInst.callBridge('GET', '/__pixel_api/meta')
+check('toggle-favorite sends DELETE and updates in-memory groupMeta immediately',
+  unfav.body?.ok === true && favCalls[0]?.method === 'DELETE'
+  && metaAfterUnfav.body?.data?.groups?.['pixel/room-1024']?.isFavorited === false,
+  { unfav: unfav.body, favCalls })
+
+// Price confirmation: STALE auto-refresh, then ack-all
+const staleAck = await bridgeInst.callBridge('POST', '/__pixel_api/action', { action: 'ack-group-ratio', group: 'room-1024', ratio: 0.8 })
+check('ack-group-ratio handles GROUP_RATIO_CHANGE_STALE and refreshes latest ratio (0.9)',
+  staleAck.body?.ok === false && staleAck.body?.stale === true
+  && staleAck.body?.priceChanges?.groupRatio?.[0]?.currentRatio === 0.9, staleAck.body)
+const ackAll = await bridgeInst.callBridge('POST', '/__pixel_api/action', { action: 'ack-all-prices' })
+check('ack-all-prices confirms both group-ratio and model-price changes cleanly',
+  ackAll.body?.ok === true && ackAll.body?.priceChanges?.groupRatio?.length === 0
+  && ackAll.body?.priceChanges?.modelPrice?.length === 0, ackAll.body)
+
+// SMS send (GET with purpose=login + LocalCaptcha) and SMS login
+const smsInst = await bootInstance(undefined, { config: { username: '' }, withBridge: true })
+const badPhone = await smsInst.callBridge('POST', '/__pixel_api/action', { action: 'sms-send', phone: '12345' })
+check('sms-send rejects invalid phone before hitting site', badPhone.body?.ok === false && badPhone.body?.code === 'INVALID_PHONE', badPhone.body)
+const sentSms = await smsInst.callBridge('POST', '/__pixel_api/action', { action: 'sms-send', phone: '+86 138-0013-8000' })
+check('sms-send normalizes phone, calls GET /api/sms_verification?phone=13800138000&purpose=login with LocalCaptcha token',
+  sentSms.body?.ok === true && smsCalls[0]?.method === 'GET'
+  && smsCalls[0]?.query === '?phone=13800138000&purpose=login' && smsCalls[0]?.cap === 'sms-cap-token',
+  { res: sentSms.body, call: smsCalls[0] })
+const loggedSms = await smsInst.callBridge('POST', '/__pixel_api/action', { action: 'sms-login', phone: '13800138000', code: '654321' })
+check('sms-login signs in via POST /api/user/login/sms, stores refresh cookie, and mounts routes',
+  loggedSms.body?.ok === true && smsInst.credentials.has('PIXEL_API_REFRESH') && smsInst.status()?.state === 'ok',
+  { res: loggedSms.body, status: smsInst.status() })
+
+siteExtraHandler = null
+siteGroups = DEFAULT_GROUPS
+siteStatusData = { quota_per_unit: 500000, quota_display_type: 'USD' }
 
 check('every site request refused redirects', redirectViolations === 0, redirectViolations)
 const unsignalled = apiCalls.filter((call) => !call.signalled)
