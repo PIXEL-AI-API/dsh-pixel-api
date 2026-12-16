@@ -17,7 +17,8 @@
 // Exits 1 when a check fails.
 import { constants as cryptoConstants, createDecipheriv, createHash, generateKeyPairSync, privateDecrypt } from 'node:crypto'
 import { EventEmitter } from 'node:events'
-import { writeFileSync } from 'node:fs'
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import { isDeepStrictEqual } from 'node:util'
@@ -211,9 +212,13 @@ let redirectViolations = 0
 // each site call; /pg/chat/completions has its idle watchdog instead), and the
 // Authorization it sent.
 const apiCalls = []
+let externalFetchHandler = null
 globalThis.fetch = async (url, init = {}) => {
   const target = new URL(String(url))
-  if (target.origin !== SITE) throw new Error(`unexpected host ${target.origin}`)
+  if (target.origin !== SITE) {
+    if (externalFetchHandler) return externalFetchHandler(target, init)
+    throw new Error(`unexpected host ${target.origin}`)
+  }
   if (init.redirect !== 'error') redirectViolations += 1
   if (target.pathname.startsWith('/api/')) {
     apiCalls.push({
@@ -1834,13 +1839,19 @@ check('prepareCall snapshot preserves openaiReasoningReplay=true even after late
   chatBodies.length > beforePrep ? chatBodies.at(-1)?.messages : null)
 
 // ---------------------------------------------------------------------------
-// Pricing filtering (supported_endpoint_types) and model_order sorting.
+// Pricing filtering (keeps chat + image models; excludes video/embedding/rerank/tools)
+// and model_order sorting.
 log('Pricing filtering and model_order sorting')
 sitePricing = {
   success: true,
   data: [
-    { model_name: 'dall-e-3', enable_groups: ['default'], supported_endpoint_types: ['image-generation'] },
-    { model_name: 'sora-2', enable_groups: ['default'], supported_endpoint_types: ['openai-video'] },
+    { model_name: 'gpt-image-2.5-flare', enable_groups: ['default'], supported_endpoint_types: ['image-generation', 'openai'], price_category: 'standard_image_audio' },
+    { model_name: 'muse-image', enable_groups: ['default'], supported_endpoint_types: ['openai'], price_category: 'standard_image_audio' },
+    { model_name: 'gemini-nano-banana-3', enable_groups: ['default'], supported_endpoint_types: ['openai', 'gemini'], price_category: 'micro_tool' },
+    { model_name: 'sora-2', enable_groups: ['default'], supported_endpoint_types: ['openai-video'], price_category: 'media_video' },
+    { model_name: 'seedance2.5-A', enable_groups: ['default'], supported_endpoint_types: ['openai-video', 'openai-response'], price_category: 'media_video' },
+    { model_name: 'muse-video', enable_groups: ['default'], supported_endpoint_types: ['openai'], price_category: 'media_video' },
+    { model_name: 'deepseek-search', enable_groups: ['default'], supported_endpoint_types: ['deepseek-tools-search'], price_category: 'micro_tool' },
     { model_name: 'text-embedding-3-large', enable_groups: ['default'], supported_endpoint_types: ['embeddings'] },
     { model_name: 'bge-reranker', enable_groups: ['default'], supported_endpoint_types: ['jina-rerank'] },
     { model_name: 'gpt-older', enable_groups: ['default'], supported_endpoint_types: ['openai'] },
@@ -1856,11 +1867,22 @@ sitePricing = {
 }
 const filteredInst = await bootInstance('seed-refresh-pricing')
 await until(() => filteredInst.status()?.state === 'ok' && filteredInst.registered.length > 0)
-const listedModels = (await filteredInst.llm.listModels('pixel/default')).map((m) => m.id)
-check('non-chat endpoints filtered out; chat models sorted by model_order (recommended -> requests -> original)',
-  isDeepStrictEqual(listedModels, ['claude-sonnet-4', 'gemini-2.5-pro', 'codex-1', 'gpt-older', 'legacy-no-endpoints']),
+const listedEntries = await filteredInst.llm.listModels('pixel/default')
+const listedModels = listedEntries.map((m) => m.id)
+check('video/embedding/rerank/search filtered out; chat + image models kept and sorted by model_order',
+  isDeepStrictEqual(listedModels, [
+    'claude-sonnet-4', 'gemini-2.5-pro', 'codex-1',
+    'gpt-image-2.5-flare', 'muse-image', 'gemini-nano-banana-3',
+    'gpt-older', 'legacy-no-endpoints',
+  ]),
   listedModels)
-check('auth.models counts only kept chat models', filteredInst.status()?.models === 5, filteredInst.status()?.models)
+check('auth.models counts kept chat + image models', filteredInst.status()?.models === 8, filteredInst.status()?.models)
+const imgInfo = await filteredInst.llm.resolveModelInfo('pixel/default', 'gpt-image-2.5-flare')
+const chatImgInfo = await filteredInst.llm.resolveModelInfo('pixel/default', 'gemini-nano-banana-3')
+const chatInfo = await filteredInst.llm.resolveModelInfo('pixel/default', 'claude-sonnet-4')
+check('image models omit reasoning efforts while chat models keep them',
+  imgInfo?.reasoning === undefined && chatImgInfo?.reasoning === undefined && chatInfo?.reasoning?.efforts?.length === 6,
+  { img: imgInfo?.reasoning, chatImg: chatImgInfo?.reasoning, chat: chatInfo?.reasoning?.efforts?.length })
 sitePricing = null
 
 // ---------------------------------------------------------------------------
@@ -2328,6 +2350,190 @@ for (const [label, route] of [
   check('PRICE_CONFIRMATION_REQUIRED guides user to 设置 → PIXEL API',
     fin?.failure?.code === 'PRICE_CONFIRMATION_REQUIRED' && fin.failure.message.includes('设置 → PIXEL API'),
     fin?.failure)
+}
+
+// ---------------------------------------------------------------------------
+// Image generation (/pg/images/generations, /pg/images/edits, and chat-image
+// inline base64 persistence + Unicode/space/parenthesis path encoding).
+log('Image generation & local persistence')
+{
+  // Use a temp dir with CJK, space, and parentheses to exercise Markdown destination escaping.
+  const baseTmp = mkdtempSync(join(tmpdir(), 'pxa-img-'))
+  const imgDir = join(baseTmp, '测试目录 (1)')
+  const prevImgDir = process.env.PIXEL_API_IMAGE_DIR
+  process.env.PIXEL_API_IMAGE_DIR = imgDir
+  const TINY_PNG = Buffer.from(
+    'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+ip1sAAAAASUVORK5CYII=',
+    'base64',
+  )
+  const TINY_PNG_B64 = TINY_PNG.toString('base64')
+
+  try {
+    // 8a. Dedicated text-to-image model -> POST /pg/images/generations with New-Api-Group header.
+    let genReq = null
+    siteExtraHandler = async (target, init) => {
+      if (target.pathname === '/pg/images/generations') {
+        genReq = {
+          headers: new Headers(init.headers ?? {}),
+          body: JSON.parse(init.body),
+        }
+        return json({
+          created: 1700000000,
+          data: [{ b64_json: TINY_PNG_B64, revised_prompt: 'A fluffy white rabbit' }],
+          usage: { input_tokens: 12, output_tokens: 100, total_tokens: 112 },
+        }, 200, withRequestId)
+      }
+      return undefined
+    }
+    const genChunks = await collect(llm.stream({
+      provider: 'pixel/default',
+      model: 'gpt-image-2.5-flare',
+      sessionId: 'sess-img-1',
+      messages: [userSays('画一个兔子')],
+    }))
+    const genText = genChunks.filter((c) => c.type === 'text-delta').map((c) => c.text).join('')
+    const genUsage = genChunks.find((c) => c.type === 'usage')?.usage
+    const mdMatch = /^!\[([^\]]+)\]\(([^)]+)\)$/.exec(genText.trim())
+    const decodedPath = mdMatch ? decodeURIComponent(mdMatch[2]) : ''
+    check('dedicated image model calls /pg/images/generations with New-Api-Group header and pure JSON body',
+      genReq?.headers.get('new-api-group') === 'default'
+      && genReq?.headers.get('x-deepseek-harness-session-id') === 'sess-img-1'
+      && genReq?.body?.model === 'gpt-image-2.5-flare'
+      && genReq?.body?.prompt === '画一个兔子'
+      && !('group' in (genReq?.body ?? {})),
+      { group: genReq?.headers.get('new-api-group'), body: genReq?.body })
+    check('generated b64_json image saved locally and encoded safely for DSH MarkdownText (CJK + spaces + parens)',
+      mdMatch !== null
+      && mdMatch[1] === 'A fluffy white rabbit'
+      && !mdMatch[2].includes(' ') && !mdMatch[2].includes('(') && !mdMatch[2].includes(')')
+      && existsSync(decodedPath)
+      && readFileSync(decodedPath).equals(TINY_PNG),
+      { genText, decodedPath })
+    check('image generation usage mapped cleanly',
+      genUsage?.inputTokens === 12 && genUsage?.outputTokens === 100 && genUsage?.totalTokens === 112,
+      genUsage)
+
+    // 8b. Dedicated image model with attached reference image -> POST /pg/images/edits (multipart/form-data).
+    let editReq = null
+    siteExtraHandler = async (target, init) => {
+      if (target.pathname === '/pg/images/edits') {
+        const fd = init.body
+        editReq = {
+          headers: new Headers(init.headers ?? {}),
+          isFormData: fd instanceof FormData,
+          model: fd instanceof FormData ? fd.get('model') : null,
+          prompt: fd instanceof FormData ? fd.get('prompt') : null,
+          groupField: fd instanceof FormData ? fd.get('group') : null,
+          imageFile: fd instanceof FormData ? fd.get('image') : null,
+        }
+        return json({ created: 1700000001, data: [{ b64_json: TINY_PNG_B64 }] }, 200, withRequestId)
+      }
+      return undefined
+    }
+    readImageRequest = async () => ({ mediaType: 'image/png', data: TINY_PNG, bytes: TINY_PNG.length, width: 1, height: 1 })
+    const editChunks = await collect(llm.stream({
+      provider: 'pixel/default',
+      model: 'gpt-image-2.6',
+      messages: [{ role: 'user', content: [textBlock('把兔子改成蓝色'), imageBlock('ref-rabbit')] }],
+    }))
+    readImageRequest = noImages
+    const editText = editChunks.filter((c) => c.type === 'text-delta').map((c) => c.text).join('')
+    const editMatch = /^!\[([^\]]+)\]\(([^)]+)\)$/.exec(editText.trim())
+    check('dedicated image model with attached reference image calls /pg/images/edits multipart',
+      editReq?.isFormData === true
+      && editReq.headers.get('new-api-group') === 'default'
+      && editReq.model === 'gpt-image-2.6'
+      && editReq.prompt === '把兔子改成蓝色'
+      && editReq.groupField === null
+      && editReq.imageFile instanceof Blob && editReq.imageFile.size === TINY_PNG.length
+      && editMatch !== null && existsSync(decodeURIComponent(editMatch[2])),
+      { editReq, editText })
+
+    // 8c. Dedicated image model returning an HTTPS url downloads and saves locally (with fallback on failure).
+    siteExtraHandler = async (target) => {
+      if (target.pathname === '/pg/images/generations') {
+        return json({ created: 1700000002, data: [{ url: 'https://cdn.example/rabbit.png' }] })
+      }
+      return undefined
+    }
+    externalFetchHandler = async (target) => {
+      if (target.href === 'https://cdn.example/rabbit.png') {
+        return new Response(TINY_PNG, { status: 200, headers: { 'content-type': 'image/png' } })
+      }
+      return new Response('not found', { status: 404 })
+    }
+    const urlChunks = await collect(llm.stream({
+      provider: 'pixel/default',
+      model: 'doubao-seedream-5-0-pro',
+      messages: [userSays('画一只猫')],
+    }))
+    const urlText = urlChunks.filter((c) => c.type === 'text-delta').map((c) => c.text).join('')
+    const urlMatch = /^!\[([^\]]+)\]\(([^)]+)\)$/.exec(urlText.trim())
+    check('image response HTTPS url is downloaded and saved locally',
+      urlMatch !== null && !urlMatch[2].startsWith('http') && existsSync(decodeURIComponent(urlMatch[2])),
+      urlText)
+
+    // Fallback to original HTTPS URL when external download fails.
+    externalFetchHandler = async () => new Response('forbidden', { status: 403 })
+    const fbChunks = await collect(llm.stream({
+      provider: 'pixel/default',
+      model: 'doubao-seedream-5-0-pro',
+      messages: [userSays('画一只狗')],
+    }))
+    const fbText = fbChunks.filter((c) => c.type === 'text-delta').map((c) => c.text).join('')
+    check('image response HTTPS url falls back to original URL if local download fails',
+      fbText === '![画一只狗](https://cdn.example/rabbit.png)', fbText)
+    externalFetchHandler = null
+    siteExtraHandler = null
+
+    // 8d. Chat multimodal image model (gemini-nano-banana-3): strips tools & coding system prompt,
+    //     and streamingly rewrites split `![image](data:image/png;base64,...)` into a local PNG path.
+    const beforeBanana = chatBodies.length
+    const splitAt = Math.floor(TINY_PNG_B64.length / 2)
+    chat = () => sse([
+      choice({ content: '好的，这是为你画的兔子：\n\n![兔' }),
+      choice({ content: `子](data:image/png;base64,${TINY_PNG_B64.slice(0, splitAt)}` }),
+      choice({ content: `${TINY_PNG_B64.slice(splitAt)})\n\n满意吗？` }),
+      choice({}, 'stop'),
+      usage,
+      '[DONE]',
+    ])
+    const bananaChunks = await collect(llm.stream({
+      provider: 'pixel/default',
+      model: 'gemini-nano-banana-3',
+      system: 'You are a software engineering coding assistant.',
+      tools: [{ name: 'bash', description: 'run bash', parameters: { type: 'object' } }],
+      messages: [
+        { role: 'developer', content: [textBlock('developer rule')] },
+        userSays('画一个兔子'),
+      ],
+    }))
+    const bananaBody = chatBodies[beforeBanana]
+    const bananaText = bananaChunks.filter((c) => c.type === 'text-delta').map((c) => c.text).join('')
+    const bananaMatch = /!\[兔子\]\(([^)]+)\)/.exec(bananaText)
+    check('chat-image model (gemini-nano-banana-3) omits coding system prompt, developer msgs, tools, and reasoning_effort',
+      bananaBody !== undefined
+      && !('tools' in bananaBody)
+      && !('reasoning_effort' in bananaBody)
+      && (bananaBody.messages ?? []).every((m) => m.role !== 'system' && m.role !== 'developer')
+      && bananaBody.messages?.length === 1,
+      { bananaBody, finish: finishOf(bananaChunks) })
+    check('chat-image streamed split data:image/png;base64 Markdown is saved locally and rewritten',
+      bananaText.includes('好的，这是为你画的兔子：')
+      && bananaText.includes('满意吗？')
+      && !bananaText.includes('data:image/')
+      && bananaMatch !== null
+      && existsSync(decodeURIComponent(bananaMatch[1]))
+      && readFileSync(decodeURIComponent(bananaMatch[1])).equals(TINY_PNG),
+      bananaText)
+  } finally {
+    externalFetchHandler = null
+    siteExtraHandler = null
+    readImageRequest = noImages
+    if (prevImgDir === undefined) delete process.env.PIXEL_API_IMAGE_DIR
+    else process.env.PIXEL_API_IMAGE_DIR = prevImgDir
+    rmSync(baseTmp, { recursive: true, force: true })
+  }
 }
 
 check('every site request refused redirects', redirectViolations === 0, redirectViolations)

@@ -147,6 +147,7 @@ window.__ModuleLoader__.load({
       'picker.badge.rec': '推荐',
       'picker.badge.alert': '异常',
       'picker.badge.closed': '暂未开放',
+      'picker.badge.image': '生图',
       'picker.fav.add': '收藏分组',
       'picker.fav.remove': '取消收藏',
       'picker.closed.next': '下次开放 {time}',
@@ -287,6 +288,7 @@ window.__ModuleLoader__.load({
       'picker.badge.rec': 'Rec',
       'picker.badge.alert': 'Alert',
       'picker.badge.closed': 'Closed',
+      'picker.badge.image': 'Image',
       'picker.fav.add': 'Add favorite',
       'picker.fav.remove': 'Remove favorite',
       'picker.closed.next': 'Opens {time}',
@@ -2487,6 +2489,11 @@ window.__ModuleLoader__.load({
           color: var(--dsw-alias-label-secondary);
           background: var(--dsw-alias-interactive-bg-hover, rgba(128,128,128,.12));
         }
+        .pxm-model-badge.img {
+          color: var(--dsw-alias-state-business-primary, #4d6bfe);
+          background: color-mix(in srgb, var(--dsw-alias-state-business-primary, #4d6bfe) 12%, transparent);
+          font-weight: 500;
+        }
       `
       document.head.appendChild(style)
       return () => style.remove()
@@ -2499,6 +2506,8 @@ window.__ModuleLoader__.load({
       stroke: 'currentColor', strokeWidth: 2.5, strokeLinecap: 'round', strokeLinejoin: 'round' },
       h('polyline', { points: '20 6 9 17 4 12' }))
 
+    const IMAGE_MODEL_FALLBACK_RE = /(?:^|\/)(?:dall-e|gpt-image-|chatgpt-image-|qwen-image|z-image|wan(?:x)?[\d.]+-(?:image|t2i)|imagen-|flux(?:\.1)?-|.*seedream|grok-(?:2|imagine)-image|cogview|glm-image|image-01|kolors|muse-image|minimax-image|gemini-.*(?:nano-banana|image)|nano-banana)/i
+
     function SplitModelSelect(props) {
       // `tp` is the page's copy function, injected by apply below.
       const { locked, available, directory, load, select, tp: t, resolveText } = props
@@ -2510,6 +2519,7 @@ window.__ModuleLoader__.load({
       const [filterMode, setFilterMode] = useState('all')
       const [sortMode, setSortMode] = useState('default')
       const [groupMeta, setGroupMeta] = useState({})
+      const [imageModelIds, setImageModelIds] = useState(() => new Set())
       const [hl, setHl] = useState(0)
       const [pos, setPos] = useState(null)
       const [error, setError] = useState(null)
@@ -2530,6 +2540,9 @@ window.__ModuleLoader__.load({
       const fetchMeta = useCallback(() => {
         void bridgeGetMeta().then((data) => {
           if (data && data.groups && typeof data.groups === 'object') setGroupMeta(data.groups)
+          if (data && Array.isArray(data.imageModels)) {
+            setImageModelIds(new Set(data.imageModels.filter((id) => typeof id === 'string')))
+          }
         })
       }, [])
 
@@ -2966,7 +2979,8 @@ window.__ModuleLoader__.load({
               const selected = current && shownGroup && current.provider === shownGroup.id && current.model === m.id
               const pending = state.pending && shownGroup && state.pending.provider === shownGroup.id && state.pending.model === m.id
               const modelName = localized(m.name) || m.id
-              const badgeText = m.badge && m.badge.text ? localized(m.badge.text) : ''
+              const isImageModel = imageModelIds.has(m.id) || IMAGE_MODEL_FALLBACK_RE.test(m.id)
+              const badgeText = (m.badge && m.badge.text ? localized(m.badge.text) : '') || (isImageModel ? t('picker.badge.image') : '')
               return h('button', {
                 key: m.id,
                 id: optionId(m),
@@ -2981,7 +2995,7 @@ window.__ModuleLoader__.load({
                 onClick: () => chooseModel(shownGroup, m),
               },
                 h('span', { className: 'pxm-name' }, modelName),
-                badgeText ? h('span', { className: 'pxm-model-badge' }, badgeText) : null,
+                badgeText ? h('span', { className: 'pxm-model-badge' + (isImageModel && !(m.badge && m.badge.text) ? ' img' : '') }, badgeText) : null,
                 pending ? h('span', { className: 'pxm-note', style: { padding: 0 } }, t('picker.switching')) : selected ? h(SmallCheck) : null,
               )
             }),

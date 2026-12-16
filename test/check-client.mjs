@@ -866,7 +866,7 @@ directoryState = {
   status: 'ready',
   groups: [
     { id: 'deepseek-account', name: 'DeepSeek', models: [model('deepseek-v4')] },
-    { id: 'pixel/main', name: 'Main room ×1', models: [model('gpt-5', { reasoning: { efforts: EFFORTS } }), model('gpt-5-mini')] },
+    { id: 'pixel/main', name: 'Main room ×1', models: [model('gpt-5', { reasoning: { efforts: EFFORTS } }), model('gpt-5-mini'), model('gpt-image-2.5-flare')] },
     { id: 'pixel/auto', name: 'Auto pick ×自动', models: [model('gpt-5')] },
     { id: 'pixel/empty', name: 'Empty room ×0.5', models: [] },
   ],
@@ -1162,6 +1162,35 @@ await groupButton('夜间房').props.onClick()
 await settlePicker()
 check('closed room displays next-open banner in right column',
   renderer.text.includes('该分组暂未开放，下次开放时间：'))
+
+// Image generation models carry the 生图 badge in the picker (via bridge imageModels or fallback pattern).
+directoryState = {
+  ...directoryState,
+  groups: [
+    { id: 'pixel/room-img', name: '生图房 ×1', models: [model('gpt-image-2.5-flare'), model('gemini-nano-banana-3'), model('claude-sonnet-4-6')] },
+  ],
+  current: { provider: 'pixel/room-img', model: 'gpt-image-2.5-flare' },
+}
+bridgeHandler = (url) => {
+  if (url.startsWith('/__pixel_api/meta')) {
+    return {
+      status: 200,
+      body: {
+        ok: true,
+        data: {
+          authState: 'ok',
+          groups: { 'pixel/room-img': { id: 'pixel/room-img', key: 'room-img', name: '生图房', isRoom: true, rawRatio: 1 } },
+          imageModels: ['gpt-image-2.5-flare', 'gemini-nano-banana-3'],
+        },
+      },
+    }
+  }
+  return { status: 200, body: { ok: true } }
+}
+await settlePicker()
+await openPicker()
+const imgBadgeCount = renderer.elements.filter((el) => hasClass(el, 'pxm-model-badge') && hasClass(el, 'img') && textOf(el.props.children) === '生图').length
+check('image models show the 生图 badge while regular chat models do not', imgBadgeCount === 2, imgBadgeCount)
 bridgeHandler = null
 check('no render errors in enhanced model picker', renderer.errors.length === 0, renderer.errors)
 

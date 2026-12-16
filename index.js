@@ -37,7 +37,7 @@ import {
   randomBytes,
   randomUUID,
 } from 'node:crypto'
-import { appendFileSync, mkdirSync, readFileSync, statSync, renameSync } from 'node:fs'
+import { appendFileSync, mkdirSync, readFileSync, statSync, renameSync, writeFileSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { execFile } from 'node:child_process'
 
@@ -445,9 +445,19 @@ const BRIDGE_HEADER = 'x-requested-with'
 const BRIDGE_HEADER_VALUE = 'pixel-api'
 
 // Chat-compatible endpoint types from /api/pricing supported_endpoint_types
-// (new-api-main relaykit/types/endpoint_type.go). Non-chat models (image,
-// video, embeddings, rerank, search/fetch) are excluded from the chat picker.
+// (new-api-main relaykit/types/endpoint_type.go).
 const CHAT_ENDPOINT_TYPES = new Set(['openai', 'openai-response', 'anthropic', 'gemini'])
+// Video / audio-only models are excluded from the DSH chat/image picker.
+const VIDEO_MODEL_NAME = /(?:^|\/)(?:seedance|muse-video|grok-imagine-video|minimax-(?:hailuo|h\d)|sora-|kling-|vidu-|veo-|runway-|luma-)/i
+const AUDIO_ONLY_MODEL_NAME = /(?:^|\/)(?:whisper|tts-|gpt-4o-.*tts|fish-audio|cosyvoice)/i
+// Dedicated image generation models routed to /pg/images/generations & /pg/images/edits
+// (mirrors new-api-main common/model.go ImageGenerationModels + PIXEL site image models).
+const DEDICATED_IMAGE_MODEL_NAME = /(?:^|\/)(?:dall-e|gpt-image-|chatgpt-image-|qwen-image|z-image|wan(?:x)?[\d.]+-(?:image|t2i)|imagen-|flux(?:\.1)?-|.*seedream|grok-(?:2|imagine)-image|cogview|glm-image|image-01|kolors|muse-image|minimax-image)/i
+// Native multimodal chat image models routed through /pg/chat/completions
+// with tools/coding system prompt stripped and inline base64 images saved locally.
+const CHAT_IMAGE_MODEL_NAME = /(?:^|\/)(?:gemini-.*(?:nano-banana|image)|nano-banana)/i
+const MAX_GENERATED_IMAGE_BYTES = 50 * 1024 * 1024
+const IMAGE_DOWNLOAD_TIMEOUT_MS = 60_000
 
 // Site status (display + auth capabilities) cache TTL.
 const SITE_STATUS_TTL_MS = 60_000
@@ -536,12 +546,301 @@ function normalizeMainlandPhone(raw) {
   return /^1[3-9]\d{9}$/.test(s) ? s : ''
 }
 
-// Whether a /api/pricing entry exposes at least one chat-compatible endpoint.
-// Entries without supported_endpoint_types (legacy server/tests) are kept.
-function isChatPricingItem(item) {
-  const endpoints = item?.supported_endpoint_types
-  if (!Array.isArray(endpoints) || endpoints.length === 0) return true
-  return endpoints.some((ep) => CHAT_ENDPOINT_TYPES.has(String(ep).toLowerCase()))
+// Classify a /api/pricing entry into:
+//   'chat'       — ordinary chat/coding model (/pg/chat/completions)
+//   'image-gen'  — dedicated image model (/pg/images/generations & /pg/images/edits)
+//   'chat-image' — chat multimodal image model (/pg/chat/completions, no tools, local image persistence)
+//   'exclude'    — video / audio-only / embedding / rerank / search / fetch (hidden from picker)
+function classifyPricingItem(item) {
+  const id = String(item?.model_name ?? '')
+  const cat = String(item?.price_category ?? '').toLowerCase()
+  const endpoints = Array.isArray(item?.supported_endpoint_types)
+    ? item.supported_endpoint_types.map((ep) => String(ep).toLowerCase())
+    : []
+  if (cat === 'media_video') return 'exclude'
+  if (endpoints.includes('openai-video') && !endpoints.includes('image-generation')) return 'exclude'
+  if (VIDEO_MODEL_NAME.test(id)) return 'exclude'
+  if (CHAT_IMAGE_MODEL_NAME.test(id)) return 'chat-image'
+  if (endpoints.includes('image-generation')) return 'image-gen'
+  if (DEDICATED_IMAGE_MODEL_NAME.test(id)) return 'image-gen'
+  if (cat === 'standard_image_audio' && !AUDIO_ONLY_MODEL_NAME.test(id) && /(?:image|draw|paint|img)/i.test(id)) {
+    return 'image-gen'
+  }
+  if (AUDIO_ONLY_MODEL_NAME.test(id)) return 'exclude'
+  // Entries without supported_endpoint_types (legacy servers/tests) stay as chat.
+  if (endpoints.length === 0) return 'chat'
+  return endpoints.some((ep) => CHAT_ENDPOINT_TYPES.has(ep)) ? 'chat' : 'exclude'
+}
+
+// Resolve whether a model id is a dedicated image model, chat image model, or regular chat model.
+function inferModelImageMode(modelId, catalog) {
+  const id = String(modelId ?? '')
+  if (!id) return null
+  if (catalog?.imageModes?.has(id)) return catalog.imageModes.get(id)
+  if (CHAT_IMAGE_MODEL_NAME.test(id)) return 'chat-image'
+  if (DEDICATED_IMAGE_MODEL_NAME.test(id)) return 'image-gen'
+  return null
+}
+
+function isExcludedModelId(modelId, catalog) {
+  const id = String(modelId ?? '')
+  if (!id) return true
+  if (catalog?.excludedModels?.has(id)) return true
+  return VIDEO_MODEL_NAME.test(id) || AUDIO_ONLY_MODEL_NAME.test(id)
+}
+
+// ---------------------------------------------------------------------------
+// Generated image persistence (~/.dsh/pixel-api/generated) & Markdown encoding.
+// DSH's MarkdownText renders local absolute image paths natively via /api/file
+// (with click-to-zoom Lightbox and permanent chat-history retention), whereas
+// inline `data:image/...` URLs are stripped to plain alt text. Saving generated
+// images locally avoids both data-URL stripping and multi-MB history bloat.
+// ---------------------------------------------------------------------------
+
+function generatedImagesDir() {
+  return process.env.PIXEL_API_IMAGE_DIR || join(homedir(), '.dsh', 'pixel-api', 'generated')
+}
+
+function detectImageExt(buf, mimeHint) {
+  if (buf && buf.length >= 12) {
+    if (buf[0] === 0x89 && buf[1] === 0x50 && buf[2] === 0x4e && buf[3] === 0x47) return 'png'
+    if (buf[0] === 0xff && buf[1] === 0xd8 && buf[2] === 0xff) return 'jpg'
+    if (buf[0] === 0x52 && buf[1] === 0x49 && buf[2] === 0x46 && buf[3] === 0x46
+      && buf[8] === 0x57 && buf[9] === 0x45 && buf[10] === 0x42 && buf[11] === 0x50) return 'webp'
+    if (buf[0] === 0x47 && buf[1] === 0x49 && buf[2] === 0x46 && buf[3] === 0x38) return 'gif'
+  }
+  const lower = String(mimeHint ?? '').toLowerCase()
+  if (lower.includes('jpeg') || lower.includes('jpg')) return 'jpg'
+  if (lower.includes('webp')) return 'webp'
+  if (lower.includes('gif')) return 'gif'
+  if (lower.includes('png')) return 'png'
+  return 'png'
+}
+
+function hasImageMagicBytes(buf) {
+  if (!buf || buf.length < 12) return false
+  if (buf[0] === 0x89 && buf[1] === 0x50 && buf[2] === 0x4e && buf[3] === 0x47) return true
+  if (buf[0] === 0xff && buf[1] === 0xd8 && buf[2] === 0xff) return true
+  if (buf[0] === 0x52 && buf[1] === 0x49 && buf[2] === 0x46 && buf[3] === 0x46
+    && buf[8] === 0x57 && buf[9] === 0x45 && buf[10] === 0x42 && buf[11] === 0x50) return true
+  if (buf[0] === 0x47 && buf[1] === 0x49 && buf[2] === 0x46 && buf[3] === 0x38) return true
+  return false
+}
+
+function saveGeneratedImage(buffer, mimeHint) {
+  if (!buffer || buffer.length === 0) throw new Error('empty image payload')
+  if (buffer.length > MAX_GENERATED_IMAGE_BYTES) throw new Error('generated image exceeds size limit')
+  const dir = generatedImagesDir()
+  mkdirSync(dir, { recursive: true })
+  const ext = detectImageExt(buffer, mimeHint)
+  const now = new Date()
+  const pad = (n) => String(n).padStart(2, '0')
+  const stamp = `${now.getFullYear()}${pad(now.getMonth() + 1)}${pad(now.getDate())}-${pad(now.getHours())}${pad(now.getMinutes())}${pad(now.getSeconds())}`
+  const filename = `${stamp}-${randomBytes(4).toString('hex')}.${ext}`
+  const fullPath = join(dir, filename)
+  writeFileSync(fullPath, buffer)
+  return fullPath
+}
+
+// Encode a local absolute path as a CommonMark-safe destination that DSH's
+// local-file image resolver (`decodeURIComponent` + `/^[a-z]:[\\/]/i`) parses
+// cleanly even when user directories contain CJK characters, spaces, `#`, `?`,
+// `%`, or parentheses.
+function toMarkdownImageDestination(filePath) {
+  const posix = String(filePath).replace(/\\/g, '/')
+  return posix
+    .split('/')
+    .map((seg, i) => {
+      if (i === 0 && /^[a-zA-Z]:$/.test(seg)) return seg
+      return encodeURIComponent(seg).replace(/[()]/g, (ch) => (ch === '(' ? '%28' : '%29'))
+    })
+    .join('/')
+}
+
+function sanitizeImageAlt(altText) {
+  const clean = String(altText ?? '')
+    .replace(/[\r\n\t]+/g, ' ')
+    .replace(/[\[\]]/g, '')
+    .trim()
+  return clean ? clean.slice(0, 80) : 'Generated image'
+}
+
+function formatGeneratedImageMarkdown(filePath, altText) {
+  return `![${sanitizeImageAlt(altText)}](${toMarkdownImageDestination(filePath)})`
+}
+
+function decodeBase64ToBuffer(rawBase64) {
+  const cleaned = String(rawBase64 ?? '').replace(/\s+/g, '')
+  if (!cleaned) return null
+  const buf = Buffer.from(cleaned, 'base64')
+  return buf.length > 0 ? buf : null
+}
+
+function saveDataImageUrl(dataUrl) {
+  const match = /^data:(image\/[a-zA-Z0-9.+-]+);base64,([\s\S]+)$/i.exec(String(dataUrl ?? '').trim())
+  if (!match) return null
+  const buf = decodeBase64ToBuffer(match[2])
+  if (!buf || buf.length > MAX_GENERATED_IMAGE_BYTES) return null
+  return saveGeneratedImage(buf, match[1])
+}
+
+async function downloadAndSaveImageUrl(rawUrl, signal) {
+  let parsed
+  try {
+    parsed = new URL(String(rawUrl ?? ''))
+  } catch {
+    return null
+  }
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return null
+  const timeout = AbortSignal.timeout(IMAGE_DOWNLOAD_TIMEOUT_MS)
+  const combined = signal ? AbortSignal.any([signal, timeout]) : timeout
+  try {
+    const res = await fetch(parsed.href, { redirect: 'follow', signal: combined })
+    if (!res.ok) return null
+    const declaredLen = Number(res.headers.get('content-length') || 0)
+    if (declaredLen > MAX_GENERATED_IMAGE_BYTES) return null
+    const contentType = String(res.headers.get('content-type') ?? '').split(';', 1)[0].trim().toLowerCase()
+    const chunks = []
+    let total = 0
+    if (!res.body) {
+      const buf = Buffer.from(await res.arrayBuffer())
+      if (buf.length === 0 || buf.length > MAX_GENERATED_IMAGE_BYTES) return null
+      if (!contentType.startsWith('image/') && !hasImageMagicBytes(buf)) return null
+      return saveGeneratedImage(buf, contentType)
+    }
+    const reader = res.body.getReader()
+    try {
+      while (true) {
+        const { done, value } = await reader.read()
+        if (done) break
+        total += value.byteLength
+        if (total > MAX_GENERATED_IMAGE_BYTES) return null
+        chunks.push(Buffer.from(value))
+      }
+    } finally {
+      try { reader.releaseLock() } catch {}
+    }
+    const buf = Buffer.concat(chunks, total)
+    if (buf.length === 0) return null
+    if (!contentType.startsWith('image/') && !hasImageMagicBytes(buf)) return null
+    return saveGeneratedImage(buf, contentType)
+  } catch (error) {
+    trace('image url download fallback', String(error?.message ?? error).slice(0, 200))
+    return null
+  }
+}
+
+// Streaming Markdown filter: passes ordinary text through immediately, while
+// buffering and rewriting `![alt](data:image/<type>;base64,<payload>)` into a
+// saved local file path so DSH renders inline images instead of stripping them.
+function createInlineImageRewriter(saveDataUrl = saveDataImageUrl) {
+  const DATA_PREFIX = 'data:image/'
+  let buf = ''
+  const process = (final) => {
+    let out = ''
+    while (buf.length > 0) {
+      const start = buf.indexOf('![')
+      if (start === -1) {
+        // Keep a single trailing '!' in case the next chunk starts with '['.
+        if (!final && buf.endsWith('!')) {
+          out += buf.slice(0, -1)
+          buf = '!'
+          break
+        }
+        out += buf
+        buf = ''
+        break
+      }
+      if (start > 0) {
+        out += buf.slice(0, start)
+        buf = buf.slice(start)
+      }
+      const closeBracket = buf.indexOf(']', 2)
+      if (closeBracket === -1) {
+        if (final || buf.length > 512) {
+          out += buf.slice(0, 2)
+          buf = buf.slice(2)
+          continue
+        }
+        break
+      }
+      if (closeBracket + 1 >= buf.length) {
+        if (final) {
+          out += buf
+          buf = ''
+        }
+        break
+      }
+      if (buf[closeBracket + 1] !== '(') {
+        out += buf.slice(0, closeBracket + 1)
+        buf = buf.slice(closeBracket + 1)
+        continue
+      }
+      const destStart = closeBracket + 2
+      const rest = buf.slice(destStart)
+      const lowerRest = rest.slice(0, DATA_PREFIX.length).toLowerCase()
+      if (rest.length < DATA_PREFIX.length) {
+        if (!DATA_PREFIX.startsWith(lowerRest) || final) {
+          out += buf.slice(0, destStart)
+          buf = buf.slice(destStart)
+          continue
+        }
+        break
+      }
+      if (!lowerRest.startsWith(DATA_PREFIX)) {
+        out += buf.slice(0, destStart)
+        buf = buf.slice(destStart)
+        continue
+      }
+      const closeParen = buf.indexOf(')', destStart)
+      if (closeParen === -1) {
+        // Bound absurdly huge non-terminating payload (> ~70 MB base64).
+        if (final || buf.length > Math.ceil(MAX_GENERATED_IMAGE_BYTES * 1.4)) {
+          out += buf
+          buf = ''
+        }
+        break
+      }
+      const alt = buf.slice(2, closeBracket)
+      const dest = buf.slice(destStart, closeParen)
+      let replacement = null
+      try {
+        const savedPath = saveDataUrl(dest)
+        if (savedPath) replacement = formatGeneratedImageMarkdown(savedPath, alt)
+      } catch (error) {
+        trace('inline image save FAILED', String(error?.message ?? error).slice(0, 200))
+      }
+      out += replacement ?? buf.slice(0, closeParen + 1)
+      buf = buf.slice(closeParen + 1)
+    }
+    return out
+  }
+  return {
+    push(chunk) {
+      if (!chunk) return ''
+      buf += chunk
+      return process(false)
+    },
+    flush() {
+      return process(true)
+    },
+  }
+}
+
+function mapImageUsage(usage) {
+  if (!isRecord(usage)) return undefined
+  const count = (v) => (Number.isSafeInteger(v) && v > 0 ? v : 0)
+  const input = count(usage.input_tokens) || count(usage.prompt_tokens)
+  const output = count(usage.output_tokens) || count(usage.completion_tokens)
+  const total = count(usage.total_tokens)
+  if (input === 0 && output === 0 && total === 0) return undefined
+  return {
+    inputTokens: input,
+    outputTokens: output,
+    ...(total === input + output ? { totalTokens: total } : {}),
+    cacheReadTokens: 0,
+    cacheWriteTokens: 0,
+  }
 }
 
 // Build a model rank map from /api/pricing model_order (recommended first,
@@ -1166,14 +1465,18 @@ function markClaudeCache(messages, tools) {
 
 // Serialize one Harness chat request into the site's /pg/chat/completions body.
 // Also returns `sentOpenAiReplays` so request() can self-heal if an upstream
-// account rotation rejects encrypted reasoning.
+// account rotation rejects encrypted reasoning. When `chatImageModel` is true
+// (e.g. gemini-nano-banana-*), DSH's coding-agent system prompt and tools are
+// omitted so the multimodal image model focuses purely on user turns and
+// reference images.
 async function serializeRequest(options, group, images, opts) {
   const openaiReasoningReplay = typeof opts === 'boolean' ? opts : opts?.openaiReasoningReplay === true
   const rejectedOpenAiReplays = typeof opts === 'object' ? opts?.rejectedOpenAiReplays : undefined
   const omitReasoningEffort = typeof opts === 'object' && opts?.omitReasoningEffort === true
+  const chatImageModel = typeof opts === 'object' && opts?.chatImageModel === true
   const sentOpenAiReplays = []
   const messages = []
-  if (options.system !== undefined && options.system.length > 0) {
+  if (!chatImageModel && options.system !== undefined && options.system.length > 0) {
     messages.push({ role: 'system', content: options.system })
   }
   const target = {
@@ -1183,14 +1486,19 @@ async function serializeRequest(options, group, images, opts) {
     rejectedOpenAiReplays,
     sentOpenAiReplays,
   }
-  messages.push(...await serializeMessages(options.messages, images, target))
+  const sourceMessages = chatImageModel
+    ? (options.messages ?? []).filter((m) => m.role !== 'system' && m.role !== 'developer')
+    : options.messages
+  messages.push(...await serializeMessages(sourceMessages, images, target))
 
-  const tools = options.tools?.map((tool) => ({
-    type: 'function',
-    function: { name: tool.name, description: tool.description, parameters: tool.parameters },
-  }))
+  const tools = chatImageModel
+    ? undefined
+    : options.tools?.map((tool) => ({
+      type: 'function',
+      function: { name: tool.name, description: tool.description, parameters: tool.parameters },
+    }))
   // Claude routes get cache breakpoints; every other model's body is unchanged.
-  if (/claude/i.test(options.model)) markClaudeCache(messages, tools)
+  if (!chatImageModel && /claude/i.test(options.model)) markClaudeCache(messages, tools)
 
   return {
     body: {
@@ -1204,14 +1512,14 @@ async function serializeRequest(options, group, images, opts) {
       ...(options.maxTokens === undefined ? {} : { max_tokens: options.maxTokens }),
       ...(options.stop !== undefined ? { stop: options.stop } : {}),
       // Sent only when the user picked a level (and not stripped by fallback).
-      ...(!omitReasoningEffort && options.reasoningEffort !== undefined
+      ...(!chatImageModel && !omitReasoningEffort && options.reasoningEffort !== undefined
         ? { reasoning_effort: options.reasoningEffort }
         : {}),
       // The session id as the upstream's prompt cache key for OpenAI/Codex/Grok
       // families — the site passes it through to Responses/Codex upstreams.
       // Clamped to 64 code points, matching pi-ai's clampOpenAIPromptCacheKey.
       // It is an opaque id, never conversation text.
-      ...(PROMPT_CACHE_KEY_MODEL.test(options.model) && options.sessionId !== undefined
+      ...(!chatImageModel && PROMPT_CACHE_KEY_MODEL.test(options.model) && options.sessionId !== undefined
         ? { prompt_cache_key: Array.from(String(options.sessionId)).slice(0, 64).join('') }
         : {}),
     },
@@ -1385,11 +1693,23 @@ async function* translate(payloads, facts) {
   // signatures sit on their tool blocks.
   let openaiReplay
   let geminiReplay
+  // Rewrites inline `![alt](data:image/...;base64,...)` (e.g. from Gemini
+  // multimodal image models) into saved local file paths that DSH renders.
+  const inlineImages = createInlineImageRewriter()
 
   const open = (kind) => {
     const block = { index: nextIndex++, kind, text: '' }
     order.push(block)
     return block
+  }
+  const emitText = function* (chunk) {
+    if (!chunk) return
+    if (!textBlock) {
+      textBlock = open('text')
+      yield { type: 'block-start', index: textBlock.index, blockType: 'text' }
+    }
+    textBlock.text += chunk
+    yield { type: 'text-delta', index: textBlock.index, text: chunk }
   }
   const closeBlock = (block) => (block.kind === 'tool-call'
     ? {
@@ -1399,9 +1719,11 @@ async function* translate(payloads, facts) {
       arguments: block.text.trim() === '' ? '{}' : block.text,
     }
     : { type: block.kind, text: block.text })
-  // Ahead of any terminal outcome, a failure included: end the open blocks and
-  // report the usage, so streamed output and billed usage are kept.
+  // Ahead of any terminal outcome, a failure included: flush buffered text,
+  // end the open blocks and report the usage, so streamed output and billed
+  // usage are kept.
   const settle = function* () {
+    yield* emitText(inlineImages.flush())
     for (const block of order) {
       yield { type: 'block-end', index: block.index, block: closeBlock(block) }
     }
@@ -1484,12 +1806,7 @@ async function* translate(payloads, facts) {
 
       const content = delta?.content
       if (typeof content === 'string' && content.length > 0) {
-        if (!textBlock) {
-          textBlock = open('text')
-          yield { type: 'block-start', index: textBlock.index, blockType: 'text' }
-        }
-        textBlock.text += content
-        yield { type: 'text-delta', index: textBlock.index, text: content }
+        yield* emitText(inlineImages.push(content))
       }
 
       for (const call of delta?.tool_calls ?? []) {
@@ -1651,6 +1968,33 @@ function retryAfterMs(header) {
 // Adapter.
 // ---------------------------------------------------------------------------
 
+function buildModelListEntry(provider, id, catalog) {
+  const imageMode = inferModelImageMode(id, catalog)
+  return {
+    provider,
+    id,
+    name: id,
+    inputModalities: ['text', 'image'],
+    ...(imageMode === null ? { reasoning: { efforts: REASONING_EFFORTS.map((effort) => ({ ...effort })) } } : {}),
+    ...(catalog?.meta?.has(id) ? { description: catalog.meta.get(id) } : {}),
+  }
+}
+
+function extractImagePromptAndRefs(messages) {
+  let lastUser = null
+  for (let i = (messages?.length ?? 0) - 1; i >= 0; i--) {
+    if (messages[i]?.role === 'user') {
+      lastUser = messages[i]
+      break
+    }
+  }
+  if (!lastUser) return { prompt: '', imageBlocks: [] }
+  const blocks = (lastUser.content ?? []).filter((b) => b.type !== 'tool-result')
+  const prompt = flattenText(blocks).trim()
+  const imageBlocks = blocks.filter((b) => b.type === 'image' && b.offloaded !== true)
+  return { prompt, imageBlocks }
+}
+
 class PixelAdapter extends LlmAdapter {
   constructor(deps) {
     super()
@@ -1679,29 +2023,22 @@ class PixelAdapter extends LlmAdapter {
     const catalog = this.deps.catalog()
     if (catalog) {
       const ids = sortModelIds(catalog.byGroup.get(route.group) ?? [], catalog.modelRank)
-      return ids.map((id) => ({
-        provider,
-        id,
-        name: id,
-        inputModalities: ['text', 'image'],
-        reasoning: { efforts: REASONING_EFFORTS.map((effort) => ({ ...effort })) },
-        ...(catalog.meta.has(id) ? { description: catalog.meta.get(id) } : {}),
-      }))
+      return ids.map((id) => buildModelListEntry(provider, id, catalog))
     }
     return this.deps.fallbackModels(route.group, provider).catch(() => [])
   }
 
   async resolveModel(provider, model) {
     // The site routes each request to whatever upstream model the group
-    // offers; vision-capable ones accept image parts in the same OpenAI
-    // content array. Declaring image input keeps the composer's attach button
-    // usable — a text-only upstream answers its own error, surfaced verbatim.
+    // offers; vision-capable and image-editing models accept image parts.
+    // Declaring image input keeps the composer's attach button usable.
+    const imageMode = inferModelImageMode(model, this.deps.catalog())
     return {
       provider,
       id: model,
       name: model,
       inputModalities: ['text', 'image'],
-      reasoning: { efforts: REASONING_EFFORTS.map((effort) => ({ ...effort })) },
+      ...(imageMode === null ? { reasoning: { efforts: REASONING_EFFORTS.map((effort) => ({ ...effort })) } } : {}),
       // new-api-main supports mid-conversation system/developer updates across
       // Claude, Gemini, OpenAI Responses and DeepSeek without mutating the
       // leading system prompt, preserving prompt-cache prefixes.
@@ -1781,7 +2118,150 @@ class PixelAdapter extends LlmAdapter {
     }
   }
 
+  async *requestImageGeneration(options, group, signal) {
+    const imageReader = this.deps.images()
+    const sessionHeaders = sessionAffinityHeaders(options.sessionId)
+    const { prompt, imageBlocks } = extractImagePromptAndRefs(options.messages)
+    if (!prompt) {
+      throw new LlmError('请输入生图提示词（例如：画一只在草地上晒太阳的兔子）', 'INVALID_REQUEST')
+    }
+    const isEdit = imageBlocks.length > 0
+    const refImages = []
+    if (isEdit) {
+      for (let i = 0; i < imageBlocks.length; i++) {
+        const version = await imageReader.read(imageBlocks[i].attachment)
+        const buf = Buffer.from(version.data)
+        const mediaType = version.mediaType || 'image/png'
+        const ext = detectImageExt(buf, mediaType)
+        refImages.push({ buf, mediaType, filename: `reference-${i + 1}.${ext}` })
+      }
+    }
+
+    const endpoint = isEdit ? '/pg/images/edits' : '/pg/images/generations'
+    const jsonPayload = isEdit ? null : JSON.stringify({ model: options.model, prompt, n: 1 })
+    const buildEditForm = () => {
+      const form = new FormData()
+      form.append('model', options.model)
+      form.append('prompt', prompt)
+      form.append('n', '1')
+      const field = refImages.length > 1 ? 'image[]' : 'image'
+      for (const ref of refImages) {
+        form.append(field, new Blob([ref.buf], { type: ref.mediaType }), ref.filename)
+      }
+      return form
+    }
+
+    let response
+    for (let attempt = 0; attempt < 2; attempt++) {
+      const token = await this.deps.ensureAccess()
+      try {
+        response = await siteFetch(`${SITE}${endpoint}`, {
+          method: 'POST',
+          headers: {
+            authorization: `Bearer ${token}`,
+            'new-api-group': group,
+            accept: 'application/json',
+            ...(isEdit ? {} : { 'content-type': 'application/json' }),
+            ...sessionHeaders,
+            ...attributionHeaders(),
+          },
+          body: isEdit ? buildEditForm() : jsonPayload,
+          signal,
+        })
+      } catch (error) {
+        if (signal.aborted) throw error
+        throw new LlmError(`pixel-api: image request to ${SITE} failed`, 'TRANSPORT', { cause: error })
+      }
+      if (response.status === 401 && attempt === 0) {
+        await this.deps.invalidateAccess(token)
+        continue
+      }
+      break
+    }
+
+    const requestId = response.headers.get('x-oneapi-request-id')
+    const facts = requestId ? { requestId } : {}
+    if (!response.ok) {
+      let message = `pixel-api: site error (HTTP ${response.status})`
+      let providerError
+      try {
+        const parsed = await response.json()
+        providerError = parsed?.error ?? parsed
+        if (providerError?.message) message = providerError.message
+        else if (parsed?.message) message = parsed.message
+      } catch {
+        // ignore non-JSON error body
+      }
+      if (response.status === 404 && !providerError?.code) {
+        throw new LlmError(
+          `主站尚未开启免 Key 生图接口（${endpoint}），请等待主站升级后再试`,
+          'INVALID_REQUEST',
+          { status: 404, ...facts },
+        )
+      }
+      const code = providerErrorCode(response.status, providerError)
+      if (code === PRICE_CONFIRMATION_REQUIRED_CODE) {
+        this.deps.onPriceConfirmationRequired?.()
+        message = priceConfirmationMessage(message)
+      }
+      const delay = retryAfterMs(response.headers.get('retry-after'))
+      throw new LlmError(message, code, {
+        status: response.status,
+        ...(delay === undefined ? {} : { providerRetryAfterMs: delay }),
+        ...facts,
+      })
+    }
+
+    let parsed
+    try {
+      parsed = await response.json()
+    } catch (error) {
+      throw new LlmError('pixel-api: malformed image response JSON', 'MALFORMED_RESPONSE', { cause: error, ...facts })
+    }
+    if (isRecord(parsed?.error) && isNonEmptyString(parsed.error.message)) {
+      throw new LlmError(parsed.error.message, providerErrorCode(undefined, parsed.error), facts)
+    }
+
+    const items = Array.isArray(parsed?.data) ? parsed.data : []
+    const rendered = []
+    for (const item of items) {
+      const alt = isNonEmptyString(item?.revised_prompt) ? item.revised_prompt : prompt
+      if (isNonEmptyString(item?.b64_json)) {
+        const buf = decodeBase64ToBuffer(item.b64_json)
+        if (!buf) continue
+        const savedPath = saveGeneratedImage(buf, item.mime_type || item.output_format || parsed?.output_format)
+        rendered.push(formatGeneratedImageMarkdown(savedPath, alt))
+      } else if (isNonEmptyString(item?.url)) {
+        if (/^data:image\//i.test(item.url)) {
+          const savedPath = saveDataImageUrl(item.url)
+          if (savedPath) rendered.push(formatGeneratedImageMarkdown(savedPath, alt))
+        } else if (/^https?:\/\//i.test(item.url)) {
+          const savedPath = await downloadAndSaveImageUrl(item.url, signal)
+          rendered.push(savedPath
+            ? formatGeneratedImageMarkdown(savedPath, alt)
+            : `![${sanitizeImageAlt(alt)}](${item.url})`)
+        }
+      }
+    }
+    if (rendered.length === 0) {
+      throw new LlmError('生图接口未返回有效图片数据', EMPTY_RESPONSE_CODE, facts)
+    }
+
+    const markdown = rendered.join('\n\n')
+    yield { type: 'block-start', index: 0, blockType: 'text' }
+    yield { type: 'text-delta', index: 0, text: markdown }
+    yield { type: 'block-end', index: 0, block: { type: 'text', text: markdown } }
+    const usage = mapImageUsage(parsed?.usage)
+    if (usage !== undefined) yield { type: 'usage', usage }
+    yield { type: 'finish', reason: { kind: 'stop' } }
+  }
+
   async *request(options, group, signal, onComment, openaiReasoningReplay) {
+    const imageMode = inferModelImageMode(options.model, this.deps.catalog())
+    if (imageMode === 'image-gen') {
+      yield* this.requestImageGeneration(options, group, signal)
+      return
+    }
     const imageReader = this.deps.images()
     const sessionHeaders = sessionAffinityHeaders(options.sessionId)
     let allowReplay = openaiReasoningReplay
@@ -1792,6 +2272,7 @@ class PixelAdapter extends LlmAdapter {
         openaiReasoningReplay: allowReplay,
         rejectedOpenAiReplays: this.deps.rejectedOpenAiReplays?.(),
         omitReasoningEffort,
+        chatImageModel: imageMode === 'chat-image',
       })
       const payload = JSON.stringify(body)
       let response
@@ -2838,8 +3319,9 @@ export function apply(ctx, config) {
     const items = Array.isArray(body.data) ? body.data : []
     const meta = new Map()
     const byGroup = new Map()
-    const nonChatModels = new Set()
-    const chatModels = new Set()
+    const excludedModels = new Set()
+    const imageModes = new Map()
+    const keptModels = new Set()
     const modelRank = buildModelRank(body.model_order)
     const attach = (group, id) => {
       let set = byGroup.get(group)
@@ -2849,11 +3331,15 @@ export function apply(ctx, config) {
     for (const item of items) {
       const id = item?.model_name
       if (typeof id !== 'string' || id.length === 0) continue
-      if (!isChatPricingItem(item)) {
-        nonChatModels.add(id)
+      const kind = classifyPricingItem(item)
+      if (kind === 'exclude') {
+        excludedModels.add(id)
         continue
       }
-      chatModels.add(id)
+      if (kind === 'image-gen' || kind === 'chat-image') {
+        imageModes.set(id, kind)
+      }
+      keptModels.add(id)
       if (typeof item.description === 'string' && item.description.length > 0) {
         meta.set(id, item.description)
       }
@@ -2871,7 +3357,7 @@ export function apply(ctx, config) {
         for (const id of byGroup.get(pool) ?? []) attach('auto', id)
       }
     }
-    return { byGroup, meta, nonChatModels, modelRank, total: chatModels.size }
+    return { byGroup, meta, excludedModels, imageModes, modelRank, total: keptModels.size }
   }
 
   const fetchProfile = async () => {
@@ -3321,18 +3807,9 @@ export function apply(ctx, config) {
       ids = await pending
     }
     const catalog = state.catalog
-    const filtered = catalog?.nonChatModels?.size
-      ? ids.filter((id) => !catalog.nonChatModels.has(id))
-      : ids
+    const filtered = ids.filter((id) => !isExcludedModelId(id, catalog))
     const ordered = sortModelIds(filtered, catalog?.modelRank)
-    return ordered.map((id) => ({
-      provider,
-      id,
-      name: id,
-      inputModalities: ['text', 'image'],
-      reasoning: { efforts: REASONING_EFFORTS.map((effort) => ({ ...effort })) },
-      ...(catalog?.meta?.has(id) ? { description: catalog.meta.get(id) } : {}),
-    }))
+    return ordered.map((id) => buildModelListEntry(provider, id, catalog))
   }
 
   // Pricing catalog unavailable: retry the single /api/pricing call at most
@@ -3351,14 +3828,8 @@ export function apply(ctx, config) {
     }
     const catalog = state.catalog
     if (catalog) {
-      return sortModelIds(catalog.byGroup.get(group) ?? [], catalog.modelRank).map((id) => ({
-        provider,
-        id,
-        name: id,
-        inputModalities: ['text', 'image'],
-        reasoning: { efforts: REASONING_EFFORTS.map((effort) => ({ ...effort })) },
-        ...(catalog.meta.has(id) ? { description: catalog.meta.get(id) } : {}),
-      }))
+      return sortModelIds(catalog.byGroup.get(group) ?? [], catalog.modelRank)
+        .map((id) => buildModelListEntry(provider, id, catalog))
     }
     if (state.routes.size > FALLBACK_MAX_GROUPS) return []
     return groupModels(group, provider)
@@ -3713,12 +4184,14 @@ export function apply(ctx, config) {
       }
       pruneChallenges()
       const groups = Object.fromEntries(state.groupMeta.entries())
+      const imageModels = state.catalog?.imageModes ? [...state.catalog.imageModes.keys()] : []
       sendBridgeJson(res, 200, {
         ok: true,
         data: {
           authState: sectionOf().auth?.state || 'none',
           site: status?.flags ?? DEFAULT_SITE_FLAGS,
           groups,
+          imageModels,
           priceChanges: state.priceChanges,
           pendingSlider: state.pendingSlider?.challenge ?? null,
         },
