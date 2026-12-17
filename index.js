@@ -39,6 +39,7 @@ import {
 } from 'node:crypto'
 import { appendFileSync, mkdirSync, readFileSync, statSync, renameSync, writeFileSync } from 'node:fs'
 import { homedir } from 'node:os'
+import { isIP } from 'node:net'
 import { execFile } from 'node:child_process'
 
 // Opt-in local diagnostic trail (~/.dsh/pixel-api/debug.log), enabled by the
@@ -458,6 +459,7 @@ const DEDICATED_IMAGE_MODEL_NAME = /(?:^|\/)(?:dall-e|gpt-image-|chatgpt-image-|
 const CHAT_IMAGE_MODEL_NAME = /(?:^|\/)(?:gemini-.*(?:nano-banana|image)|nano-banana)/i
 const MAX_GENERATED_IMAGE_BYTES = 50 * 1024 * 1024
 const IMAGE_DOWNLOAD_TIMEOUT_MS = 60_000
+const IMAGE_DOWNLOAD_MAX_REDIRECTS = 5
 
 // Site status (display + auth capabilities) cache TTL.
 const SITE_STATUS_TTL_MS = 60_000
@@ -669,9 +671,19 @@ function formatGeneratedImageMarkdown(filePath, altText) {
   return `![${sanitizeImageAlt(altText)}](${toMarkdownImageDestination(filePath)})`
 }
 
+function escapeMarkdownUrl(rawUrl) {
+  return String(rawUrl ?? '')
+    .replace(/[\r\n]+/g, '')
+    .trim()
+    .replace(/\s/g, '%20')
+    .replace(/[()<>]/g, (ch) => `%${ch.charCodeAt(0).toString(16).toUpperCase()}`)
+}
+
 function decodeBase64ToBuffer(rawBase64) {
   const cleaned = String(rawBase64 ?? '').replace(/\s+/g, '')
-  if (!cleaned) return null
+  if (cleaned.length < 4 || cleaned.length % 4 === 1 || !/^[A-Za-z0-9+/]+={0,2}$/.test(cleaned)) {
+    return null
+  }
   const buf = Buffer.from(cleaned, 'base64')
   return buf.length > 0 ? buf : null
 }
@@ -680,25 +692,88 @@ function saveDataImageUrl(dataUrl) {
   const match = /^data:(image\/[a-zA-Z0-9.+-]+);base64,([\s\S]+)$/i.exec(String(dataUrl ?? '').trim())
   if (!match) return null
   const buf = decodeBase64ToBuffer(match[2])
-  if (!buf || buf.length > MAX_GENERATED_IMAGE_BYTES) return null
+  if (!buf || buf.length > MAX_GENERATED_IMAGE_BYTES || !hasImageMagicBytes(buf)) return null
   return saveGeneratedImage(buf, match[1])
 }
 
+function isBlockedIpv4(ip) {
+  const parts = ip.split('.').map(Number)
+  if (parts.length !== 4 || parts.some((n) => !Number.isInteger(n) || n < 0 || n > 255)) return true
+  const [a, b] = parts
+  if (a === 0 || a === 10 || a === 127) return true
+  if (a === 100 && b >= 64 && b <= 127) return true
+  if (a === 169 && b === 254) return true
+  if (a === 172 && b >= 16 && b <= 31) return true
+  if (a === 192 && b === 168) return true
+  if (a >= 224) return true
+  return false
+}
+
+function isBlockedImageHost(rawHostname) {
+  const host = String(rawHostname ?? '').trim().toLowerCase().replace(/^\[|\]$/g, '').replace(/\.+$/, '')
+  if (!host) return true
+  if (host === 'localhost' || host.endsWith('.localhost') || host.endsWith('.local') || host.endsWith('.internal')) {
+    return true
+  }
+  const ipKind = isIP(host)
+  if (ipKind === 4) return isBlockedIpv4(host)
+  if (ipKind === 6) {
+    const clean = host.split('%', 1)[0]
+    if (clean === '::' || clean === '::1') return true
+    if (clean.startsWith('fc') || clean.startsWith('fd') || /^fe[89ab]/.test(clean) || clean.startsWith('ff')) {
+      return true
+    }
+    const mappedDotted = /^::ffff:(\d+\.\d+\.\d+\.\d+)$/.exec(clean)
+    if (mappedDotted) return isBlockedIpv4(mappedDotted[1])
+    const mappedHex = /^::ffff:([0-9a-f]{1,4}):([0-9a-f]{1,4})$/.exec(clean)
+    if (mappedHex) {
+      const hi = parseInt(mappedHex[1], 16)
+      const lo = parseInt(mappedHex[2], 16)
+      return isBlockedIpv4(`${hi >> 8}.${hi & 0xff}.${lo >> 8}.${lo & 0xff}`)
+    }
+    if (/^(?:0+:)+0*[01]$/.test(clean)) return true
+  }
+  return false
+}
+
 async function downloadAndSaveImageUrl(rawUrl, signal) {
-  let parsed
+  let current
   try {
-    parsed = new URL(String(rawUrl ?? ''))
+    current = new URL(String(rawUrl ?? ''))
   } catch {
     return null
   }
-  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return null
   const timeout = AbortSignal.timeout(IMAGE_DOWNLOAD_TIMEOUT_MS)
   const combined = signal ? AbortSignal.any([signal, timeout]) : timeout
   try {
-    const res = await fetch(parsed.href, { redirect: 'follow', signal: combined })
-    if (!res.ok) return null
+    let res = null
+    for (let hop = 0; hop <= IMAGE_DOWNLOAD_MAX_REDIRECTS; hop++) {
+      if ((current.protocol !== 'http:' && current.protocol !== 'https:') || isBlockedImageHost(current.hostname)) {
+        return null
+      }
+      res = await fetch(current.href, { redirect: 'manual', signal: combined })
+      if (res.status >= 300 && res.status < 400) {
+        const loc = res.headers.get('location')
+        await res.body?.cancel?.().catch(() => {})
+        if (!loc || hop === IMAGE_DOWNLOAD_MAX_REDIRECTS) return null
+        try {
+          current = new URL(loc, current)
+        } catch {
+          return null
+        }
+        continue
+      }
+      break
+    }
+    if (!res || !res.ok) {
+      await res?.body?.cancel?.().catch(() => {})
+      return null
+    }
     const declaredLen = Number(res.headers.get('content-length') || 0)
-    if (declaredLen > MAX_GENERATED_IMAGE_BYTES) return null
+    if (declaredLen > MAX_GENERATED_IMAGE_BYTES) {
+      await res.body?.cancel?.().catch(() => {})
+      return null
+    }
     const contentType = String(res.headers.get('content-type') ?? '').split(';', 1)[0].trim().toLowerCase()
     const chunks = []
     let total = 0
@@ -709,17 +784,23 @@ async function downloadAndSaveImageUrl(rawUrl, signal) {
       return saveGeneratedImage(buf, contentType)
     }
     const reader = res.body.getReader()
+    let overflowed = false
     try {
       while (true) {
         const { done, value } = await reader.read()
         if (done) break
         total += value.byteLength
-        if (total > MAX_GENERATED_IMAGE_BYTES) return null
+        if (total > MAX_GENERATED_IMAGE_BYTES) {
+          overflowed = true
+          await reader.cancel().catch(() => {})
+          break
+        }
         chunks.push(Buffer.from(value))
       }
     } finally {
       try { reader.releaseLock() } catch {}
     }
+    if (overflowed) return null
     const buf = Buffer.concat(chunks, total)
     if (buf.length === 0) return null
     if (!contentType.startsWith('image/') && !hasImageMagicBytes(buf)) return null
@@ -731,35 +812,227 @@ async function downloadAndSaveImageUrl(rawUrl, signal) {
 }
 
 // Streaming Markdown filter: passes ordinary text through immediately, while
-// buffering and rewriting `![alt](data:image/<type>;base64,<payload>)` into a
-// saved local file path so DSH renders inline images instead of stripping them.
+// buffering and rewriting `![alt](data:image/<type>;base64,<payload>)` in prose
+// into a saved local file path so DSH renders inline images instead of stripping
+// them. Skips fenced code blocks and inline code spans so coding examples stay
+// intact, and tracks scan progress so multi-MB base64 payloads run in O(N).
 function createInlineImageRewriter(saveDataUrl = saveDataImageUrl) {
   const DATA_PREFIX = 'data:image/'
+  const MAX_BUFFERED_DATA_URL_CHARS = Math.ceil(MAX_GENERATED_IMAGE_BYTES * 1.4)
   let buf = ''
+  let atLineStart = true
+  let fenceChar = ''
+  let fenceLen = 0
+  let inlineTicks = 0
+  let prevWasNewline = false
+  // Active capture for `![alt](data:image/...)`: stores payload chunks in an
+  // array and scans only each incoming chunk for `)` so V8 never flattens a
+  // multi-MB string per chunk (true O(N) instead of O(N^2)).
+  let capture = null
+
+  const countRun = (str, start, ch) => {
+    let i = start
+    while (i < str.length && str[i] === ch) i++
+    return i - start
+  }
+
+  const nextSpecialIndex = (str) => {
+    for (let i = 0; i < str.length; i++) {
+      const ch = str[i]
+      if (ch === '\n' || ch === '`' || ch === '!') return i
+    }
+    return -1
+  }
+
+  const nextInlineCodeIndex = (str) => {
+    for (let i = 0; i < str.length; i++) {
+      const ch = str[i]
+      if (ch === '\n' || ch === '`') return i
+    }
+    return -1
+  }
+
   const process = (final) => {
     let out = ''
     while (buf.length > 0) {
-      const start = buf.indexOf('![')
-      if (start === -1) {
-        // Keep a single trailing '!' in case the next chunk starts with '['.
-        if (!final && buf.endsWith('!')) {
-          out += buf.slice(0, -1)
-          buf = '!'
+      // 1. Inside a fenced code block: stream untouched until a matching closing fence.
+      if (fenceLen > 0) {
+        if (!atLineStart) {
+          const nl = buf.indexOf('\n')
+          if (nl === -1) {
+            out += buf
+            buf = ''
+            break
+          }
+          out += buf.slice(0, nl + 1)
+          buf = buf.slice(nl + 1)
+          atLineStart = true
+          continue
+        }
+        if (buf[0] === '\n') {
+          out += '\n'
+          buf = buf.slice(1)
+          atLineStart = true
+          continue
+        }
+        const sp = countRun(buf, 0, ' ')
+        if (!final && sp <= 3 && sp === buf.length) break
+        if (sp <= 3 && buf[sp] === fenceChar) {
+          const run = countRun(buf, sp, fenceChar)
+          if (!final && sp + run === buf.length) break
+          if (run >= fenceLen) {
+            let tail = sp + run
+            while (tail < buf.length && (buf[tail] === ' ' || buf[tail] === '\t' || buf[tail] === '\r')) tail++
+            if (tail === buf.length && !final) break
+            if (tail === buf.length || buf[tail] === '\n') {
+              const end = tail < buf.length ? tail + 1 : buf.length
+              out += buf.slice(0, end)
+              buf = buf.slice(end)
+              fenceChar = ''
+              fenceLen = 0
+              atLineStart = tail < end
+              continue
+            }
+          }
+        }
+        const nl = buf.indexOf('\n')
+        if (nl === -1) {
+          out += buf
+          buf = ''
+          atLineStart = false
           break
         }
+        out += buf.slice(0, nl + 1)
+        buf = buf.slice(nl + 1)
+        atLineStart = true
+        continue
+      }
+
+      // 2. Inside an inline backtick code span: stream untouched until matching backticks or blank line.
+      if (inlineTicks > 0) {
+        const idx = nextInlineCodeIndex(buf)
+        if (idx === -1) {
+          out += buf
+          buf = ''
+          atLineStart = false
+          prevWasNewline = false
+          break
+        }
+        if (idx > 0) {
+          out += buf.slice(0, idx)
+          buf = buf.slice(idx)
+          atLineStart = false
+          prevWasNewline = false
+        }
+        if (buf[0] === '\n') {
+          out += '\n'
+          buf = buf.slice(1)
+          atLineStart = true
+          if (prevWasNewline) {
+            inlineTicks = 0
+            prevWasNewline = false
+          } else {
+            prevWasNewline = true
+          }
+          continue
+        }
+        const run = countRun(buf, 0, '`')
+        if (!final && run === buf.length) break
+        out += buf.slice(0, run)
+        buf = buf.slice(run)
+        atLineStart = false
+        prevWasNewline = false
+        if (run === inlineTicks) inlineTicks = 0
+        continue
+      }
+
+      // 3. Normal prose: check line-start fenced code block opener (` or ~).
+      if (atLineStart) {
+        if (buf[0] === '\n') {
+          out += '\n'
+          buf = buf.slice(1)
+          continue
+        }
+        const sp = countRun(buf, 0, ' ')
+        if (!final && sp <= 3 && sp === buf.length) break
+        if (sp <= 3 && (buf[sp] === '`' || buf[sp] === '~')) {
+          const ch = buf[sp]
+          const run = countRun(buf, sp, ch)
+          if (!final && sp + run === buf.length) break
+          if (run >= 3) {
+            const nl = buf.indexOf('\n', sp + run)
+            if (nl === -1 && !final && buf.length - (sp + run) < 128) break
+            const infoEnd = nl === -1 ? buf.length : nl
+            const info = buf.slice(sp + run, infoEnd)
+            if (ch === '~' || !info.includes('`')) {
+              const end = nl === -1 ? buf.length : nl + 1
+              out += buf.slice(0, end)
+              buf = buf.slice(end)
+              fenceChar = ch
+              fenceLen = run
+              atLineStart = nl !== -1
+              continue
+            }
+            out += buf.slice(0, sp + run)
+            buf = buf.slice(sp + run)
+            inlineTicks = run
+            atLineStart = false
+            prevWasNewline = false
+            continue
+          }
+        }
+      }
+
+      // 4. Normal prose: scan to next '\n', '`', or '!'.
+      const idx = nextSpecialIndex(buf)
+      if (idx === -1) {
         out += buf
         buf = ''
+        atLineStart = false
         break
       }
-      if (start > 0) {
-        out += buf.slice(0, start)
-        buf = buf.slice(start)
+      if (idx > 0) {
+        out += buf.slice(0, idx)
+        buf = buf.slice(idx)
+        atLineStart = false
+      }
+      if (buf[0] === '\n') {
+        out += '\n'
+        buf = buf.slice(1)
+        atLineStart = true
+        continue
+      }
+      if (buf[0] === '`') {
+        const run = countRun(buf, 0, '`')
+        if (!final && run === buf.length) break
+        out += buf.slice(0, run)
+        buf = buf.slice(run)
+        inlineTicks = run
+        atLineStart = false
+        prevWasNewline = false
+        continue
+      }
+
+      // 5. buf[0] === '!': inspect potential `![alt](data:image/...;base64,...)`.
+      if (buf.length === 1) {
+        if (!final) break
+        out += '!'
+        buf = ''
+        atLineStart = false
+        break
+      }
+      if (buf[1] !== '[') {
+        out += '!'
+        buf = buf.slice(1)
+        atLineStart = false
+        continue
       }
       const closeBracket = buf.indexOf(']', 2)
       if (closeBracket === -1) {
         if (final || buf.length > 512) {
           out += buf.slice(0, 2)
           buf = buf.slice(2)
+          atLineStart = false
           continue
         }
         break
@@ -767,36 +1040,49 @@ function createInlineImageRewriter(saveDataUrl = saveDataImageUrl) {
       if (closeBracket + 1 >= buf.length) {
         if (final) {
           out += buf
+          atLineStart = buf.endsWith('\n')
           buf = ''
         }
         break
       }
       if (buf[closeBracket + 1] !== '(') {
-        out += buf.slice(0, closeBracket + 1)
-        buf = buf.slice(closeBracket + 1)
+        out += buf.slice(0, 2)
+        buf = buf.slice(2)
+        atLineStart = false
         continue
       }
       const destStart = closeBracket + 2
-      const rest = buf.slice(destStart)
-      const lowerRest = rest.slice(0, DATA_PREFIX.length).toLowerCase()
-      if (rest.length < DATA_PREFIX.length) {
-        if (!DATA_PREFIX.startsWith(lowerRest) || final) {
-          out += buf.slice(0, destStart)
-          buf = buf.slice(destStart)
+      const avail = buf.length - destStart
+      const lowerHead = buf.slice(destStart, destStart + DATA_PREFIX.length).toLowerCase()
+      if (avail < DATA_PREFIX.length) {
+        if (!DATA_PREFIX.startsWith(lowerHead) || final) {
+          out += buf.slice(0, 2)
+          buf = buf.slice(2)
+          atLineStart = false
           continue
         }
         break
       }
-      if (!lowerRest.startsWith(DATA_PREFIX)) {
-        out += buf.slice(0, destStart)
-        buf = buf.slice(destStart)
+      if (lowerHead !== DATA_PREFIX) {
+        out += buf.slice(0, 2)
+        buf = buf.slice(2)
+        atLineStart = false
         continue
       }
       const closeParen = buf.indexOf(')', destStart)
       if (closeParen === -1) {
-        // Bound absurdly huge non-terminating payload (> ~70 MB base64).
-        if (final || buf.length > Math.ceil(MAX_GENERATED_IMAGE_BYTES * 1.4)) {
+        if (final || buf.length > MAX_BUFFERED_DATA_URL_CHARS) {
           out += buf
+          atLineStart = buf.endsWith('\n')
+          buf = ''
+        } else {
+          const destPart = buf.slice(destStart)
+          capture = {
+            alt: buf.slice(2, closeBracket),
+            rawHeader: buf.slice(0, destStart),
+            chunks: [destPart],
+            len: destPart.length,
+          }
           buf = ''
         }
         break
@@ -812,16 +1098,56 @@ function createInlineImageRewriter(saveDataUrl = saveDataImageUrl) {
       }
       out += replacement ?? buf.slice(0, closeParen + 1)
       buf = buf.slice(closeParen + 1)
+      atLineStart = false
     }
     return out
+  }
+  const finishCapture = (dest) => {
+    const cap = capture
+    capture = null
+    let replacement = null
+    try {
+      const savedPath = saveDataUrl(dest)
+      if (savedPath) replacement = formatGeneratedImageMarkdown(savedPath, cap.alt)
+    } catch (error) {
+      trace('inline image save FAILED', String(error?.message ?? error).slice(0, 200))
+    }
+    atLineStart = false
+    return replacement ?? `${cap.rawHeader}${dest})`
   }
   return {
     push(chunk) {
       if (!chunk) return ''
+      if (capture !== null) {
+        const closeParen = chunk.indexOf(')')
+        if (closeParen === -1) {
+          capture.chunks.push(chunk)
+          capture.len += chunk.length
+          if (capture.len > MAX_BUFFERED_DATA_URL_CHARS) {
+            const raw = capture.rawHeader + capture.chunks.join('')
+            capture = null
+            atLineStart = raw.endsWith('\n')
+            return raw
+          }
+          return ''
+        }
+        capture.chunks.push(chunk.slice(0, closeParen))
+        const head = finishCapture(capture.chunks.join(''))
+        const rest = chunk.slice(closeParen + 1)
+        if (!rest) return head
+        buf += rest
+        return head + process(false)
+      }
       buf += chunk
       return process(false)
     },
     flush() {
+      if (capture !== null) {
+        const raw = capture.rawHeader + capture.chunks.join('')
+        capture = null
+        atLineStart = raw.endsWith('\n')
+        return raw + process(true)
+      }
       return process(true)
     },
   }
@@ -2118,7 +2444,7 @@ class PixelAdapter extends LlmAdapter {
     }
   }
 
-  async *requestImageGeneration(options, group, signal) {
+  async *requestImageGeneration(options, group, signal, onPulse) {
     const imageReader = this.deps.images()
     const sessionHeaders = sessionAffinityHeaders(options.sessionId)
     const { prompt, imageBlocks } = extractImagePromptAndRefs(options.messages)
@@ -2192,7 +2518,7 @@ class PixelAdapter extends LlmAdapter {
       } catch {
         // ignore non-JSON error body
       }
-      if (response.status === 404 && !providerError?.code) {
+      if (response.status === 404 && !providerError) {
         throw new LlmError(
           `主站尚未开启免 Key 生图接口（${endpoint}），请等待主站升级后再试`,
           'INVALID_REQUEST',
@@ -2222,29 +2548,52 @@ class PixelAdapter extends LlmAdapter {
       throw new LlmError(parsed.error.message, providerErrorCode(undefined, parsed.error), facts)
     }
 
-    const items = Array.isArray(parsed?.data) ? parsed.data : []
+    const items = Array.isArray(parsed?.data)
+      ? parsed.data
+      : isRecord(parsed?.data)
+        ? [parsed.data]
+        : []
     const rendered = []
+    let saveError = null
     for (const item of items) {
       const alt = isNonEmptyString(item?.revised_prompt) ? item.revised_prompt : prompt
       if (isNonEmptyString(item?.b64_json)) {
         const buf = decodeBase64ToBuffer(item.b64_json)
         if (!buf) continue
-        const savedPath = saveGeneratedImage(buf, item.mime_type || item.output_format || parsed?.output_format)
-        rendered.push(formatGeneratedImageMarkdown(savedPath, alt))
+        try {
+          const savedPath = saveGeneratedImage(buf, item.mime_type || item.output_format || parsed?.output_format)
+          rendered.push(formatGeneratedImageMarkdown(savedPath, alt))
+        } catch (error) {
+          saveError = error
+          trace('generated image save FAILED', String(error?.message ?? error).slice(0, 200))
+        }
       } else if (isNonEmptyString(item?.url)) {
         if (/^data:image\//i.test(item.url)) {
-          const savedPath = saveDataImageUrl(item.url)
-          if (savedPath) rendered.push(formatGeneratedImageMarkdown(savedPath, alt))
+          try {
+            const savedPath = saveDataImageUrl(item.url)
+            if (savedPath) rendered.push(formatGeneratedImageMarkdown(savedPath, alt))
+          } catch (error) {
+            saveError = error
+            trace('generated data-url image save FAILED', String(error?.message ?? error).slice(0, 200))
+          }
         } else if (/^https?:\/\//i.test(item.url)) {
+          onPulse?.()
           const savedPath = await downloadAndSaveImageUrl(item.url, signal)
           rendered.push(savedPath
             ? formatGeneratedImageMarkdown(savedPath, alt)
-            : `![${sanitizeImageAlt(alt)}](${item.url})`)
+            : `![${sanitizeImageAlt(alt)}](${escapeMarkdownUrl(item.url)})`)
         }
       }
     }
     if (rendered.length === 0) {
-      throw new LlmError('生图接口未返回有效图片数据', EMPTY_RESPONSE_CODE, facts)
+      if (saveError) {
+        throw new LlmError(
+          `图片已生成，但保存到本地失败：${describeFailure(saveError)}`,
+          'IMAGE_SAVE_FAILED',
+          { cause: saveError, ...facts },
+        )
+      }
+      throw new LlmError('生图接口未返回有效图片数据', 'MALFORMED_RESPONSE', facts)
     }
 
     const markdown = rendered.join('\n\n')
@@ -2259,7 +2608,7 @@ class PixelAdapter extends LlmAdapter {
   async *request(options, group, signal, onComment, openaiReasoningReplay) {
     const imageMode = inferModelImageMode(options.model, this.deps.catalog())
     if (imageMode === 'image-gen') {
-      yield* this.requestImageGeneration(options, group, signal)
+      yield* this.requestImageGeneration(options, group, signal, onComment)
       return
     }
     const imageReader = this.deps.images()

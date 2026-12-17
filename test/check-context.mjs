@@ -17,7 +17,7 @@
 // Exits 1 when a check fails.
 import { constants as cryptoConstants, createDecipheriv, createHash, generateKeyPairSync, privateDecrypt } from 'node:crypto'
 import { EventEmitter } from 'node:events'
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
@@ -2526,6 +2526,172 @@ log('Image generation & local persistence')
       && existsSync(decodeURIComponent(bananaMatch[1]))
       && readFileSync(decodeURIComponent(bananaMatch[1])).equals(TINY_PNG),
       bananaText)
+
+    // 8e. Local disk save failure returns non-retryable IMAGE_SAVE_FAILED (never retryable TRANSPORT).
+    const blockerFile = join(baseTmp, 'not-a-directory')
+    writeFileSync(blockerFile, 'file')
+    process.env.PIXEL_API_IMAGE_DIR = blockerFile
+    siteExtraHandler = async (target) => (target.pathname === '/pg/images/generations'
+      ? json({ created: 1700000003, data: [{ b64_json: TINY_PNG_B64 }] }, 200, withRequestId)
+      : undefined)
+    const saveFailFin = finishOf(await collect(llm.stream({
+      provider: 'pixel/default',
+      model: 'gpt-image-2.5-flare',
+      messages: [userSays('画一只猫')],
+    })))
+    process.env.PIXEL_API_IMAGE_DIR = imgDir
+    check('local image save failure throws non-retryable IMAGE_SAVE_FAILED (prevents retry double-billing)',
+      saveFailFin?.kind === 'error'
+      && saveFailFin.failure?.code === 'IMAGE_SAVE_FAILED'
+      && saveFailFin.failure?.message.includes('图片已生成，但保存到本地失败'),
+      saveFailFin)
+
+    // 8f. Single-object `data` succeeds; empty HTTP 200 throws non-retryable MALFORMED_RESPONSE.
+    siteExtraHandler = async (target) => (target.pathname === '/pg/images/generations'
+      ? json({ created: 1700000004, data: { b64_json: TINY_PNG_B64 } }, 200, withRequestId)
+      : undefined)
+    const singleChunks = await collect(llm.stream({
+      provider: 'pixel/default',
+      model: 'gpt-image-2.5-flare',
+      messages: [userSays('单对象图片')],
+    }))
+    const singleText = singleChunks.filter((c) => c.type === 'text-delta').map((c) => c.text).join('')
+    const singleMatch = /^!\[([^\]]+)\]\(([^)]+)\)$/.exec(singleText.trim())
+    check('single-object image response data is accepted and saved locally',
+      singleMatch !== null && existsSync(decodeURIComponent(singleMatch[2])),
+      singleText)
+
+    siteExtraHandler = async (target) => (target.pathname === '/pg/images/generations'
+      ? json({ created: 1700000005, data: [] }, 200, withRequestId)
+      : undefined)
+    const emptyFin = finishOf(await collect(llm.stream({
+      provider: 'pixel/default',
+      model: 'gpt-image-2.5-flare',
+      messages: [userSays('空图片响应')],
+    })))
+    check('HTTP 200 image response with no valid items fails as non-retryable MALFORMED_RESPONSE',
+      emptyFin?.kind === 'error' && emptyFin.failure?.code === 'MALFORMED_RESPONSE',
+      emptyFin)
+
+    // 8g. HTTP 404 with JSON error body preserves upstream message; plain-text 404 reports missing endpoint.
+    siteExtraHandler = async (target) => (target.pathname === '/pg/images/generations'
+      ? json({ error: { message: 'upstream model missing' } }, 404, withRequestId)
+      : undefined)
+    const json404Fin = finishOf(await collect(llm.stream({
+      provider: 'pixel/default',
+      model: 'gpt-image-2.5-flare',
+      messages: [userSays('测试404')],
+    })))
+    check('HTTP 404 JSON error without code preserves real message instead of blaming missing route',
+      json404Fin?.kind === 'error' && json404Fin.failure?.message === 'upstream model missing',
+      json404Fin)
+
+    siteExtraHandler = async (target) => (target.pathname === '/pg/images/generations'
+      ? new Response('404 page not found', { status: 404, headers: { 'content-type': 'text/plain' } })
+      : undefined)
+    const plain404Fin = finishOf(await collect(llm.stream({
+      provider: 'pixel/default',
+      model: 'gpt-image-2.5-flare',
+      messages: [userSays('测试旧主站404')],
+    })))
+    check('plain-text HTTP 404 still guides user that site has not enabled /pg/images/*',
+      plain404Fin?.kind === 'error' && plain404Fin.failure?.message.includes('主站尚未开启免 Key 生图接口'),
+      plain404Fin)
+
+    // 8h. SSRF protection: blocks direct localhost/private URLs and redirect-to-localhost; allows public redirects; escapes fallback URLs.
+    const externalHits = []
+    siteExtraHandler = async (target) => (target.pathname === '/pg/images/generations'
+      ? json({ created: 1700000006, data: [{ url: 'http://127.0.0.1:8765/api/file?path=secret.png' }] })
+      : undefined)
+    externalFetchHandler = async (target) => {
+      externalHits.push(target.href)
+      return new Response(TINY_PNG, { status: 200, headers: { 'content-type': 'image/png' } })
+    }
+    await collect(llm.stream({
+      provider: 'pixel/default',
+      model: 'doubao-seedream-5-0-pro',
+      messages: [userSays('本地地址测试')],
+    }))
+    check('downloadAndSaveImageUrl refuses direct loopback URL without fetching it',
+      externalHits.length === 0, externalHits)
+
+    siteExtraHandler = async (target) => (target.pathname === '/pg/images/generations'
+      ? json({ created: 1700000007, data: [{ url: 'https://cdn.example/hop (1).png' }] })
+      : undefined)
+    externalFetchHandler = async (target) => {
+      externalHits.push(target.href)
+      if (target.href.startsWith('https://cdn.example/hop')) {
+        return new Response(null, { status: 302, headers: { location: 'http://127.0.0.1:8765/internal.png' } })
+      }
+      return new Response(TINY_PNG, { status: 200, headers: { 'content-type': 'image/png' } })
+    }
+    const ssrfRedirectChunks = await collect(llm.stream({
+      provider: 'pixel/default',
+      model: 'doubao-seedream-5-0-pro',
+      messages: [userSays('重定向本地测试')],
+    }))
+    const ssrfRedirectText = ssrfRedirectChunks.filter((c) => c.type === 'text-delta').map((c) => c.text).join('')
+    check('redirect to loopback is blocked and fallback Markdown URL escapes spaces and parentheses',
+      externalHits.length === 1
+      && !externalHits.some((u) => u.includes('127.0.0.1'))
+      && ssrfRedirectText === '![重定向本地测试](https://cdn.example/hop%20%281%29.png)',
+      { externalHits, ssrfRedirectText })
+
+    externalHits.length = 0
+    siteExtraHandler = async (target) => (target.pathname === '/pg/images/generations'
+      ? json({ created: 1700000008, data: [{ url: 'https://cdn.example/start.png' }] })
+      : undefined)
+    externalFetchHandler = async (target) => {
+      externalHits.push(target.href)
+      if (target.href === 'https://cdn.example/start.png') {
+        return new Response(null, { status: 302, headers: { location: 'https://cdn.example/final.png' } })
+      }
+      return new Response(TINY_PNG, { status: 200, headers: { 'content-type': 'image/png' } })
+    }
+    const pubRedirectChunks = await collect(llm.stream({
+      provider: 'pixel/default',
+      model: 'doubao-seedream-5-0-pro',
+      messages: [userSays('合法CDN重定向')],
+    }))
+    const pubRedirectText = pubRedirectChunks.filter((c) => c.type === 'text-delta').map((c) => c.text).join('')
+    const pubRedirectMatch = /^!\[([^\]]+)\]\(([^)]+)\)$/.exec(pubRedirectText.trim())
+    check('legitimate public HTTPS redirect is followed and saved locally',
+      externalHits.length === 2
+      && pubRedirectMatch !== null
+      && !pubRedirectMatch[2].startsWith('http')
+      && existsSync(decodeURIComponent(pubRedirectMatch[2])),
+      { externalHits, pubRedirectText })
+    externalFetchHandler = null
+    siteExtraHandler = null
+
+    // 8i. Inline image rewriter skips placeholders, fenced code blocks, and inline code spans, while rewriting real prose images.
+    const cleanImgDir = join(baseTmp, 'rewriter-check')
+    process.env.PIXEL_API_IMAGE_DIR = cleanImgDir
+    chat = () => sse([
+      choice({ content: 'Placeholder: ![doc](data:image/png;base64,<base64-data>)\n' }),
+      choice({ content: 'Inline: `![code](data:image/png;base64,' + TINY_PNG_B64 + ')`\n' }),
+      choice({ content: '``' }),
+      choice({ content: '`markdown\n![fenced](data:image/png;base64,' + TINY_PNG_B64 + ')\n``' }),
+      choice({ content: '`\n\nReal: ![after](data:image/png;base64,' + TINY_PNG_B64.slice(0, splitAt) }),
+      choice({ content: TINY_PNG_B64.slice(splitAt) + ')' }),
+      choice({}, 'stop'),
+      usage,
+      '[DONE]',
+    ])
+    const guardChunks = await collect(llm.stream({ ...ROUTE, messages: [userSays('show markdown docs')] }))
+    const guardText = guardChunks.filter((c) => c.type === 'text-delta').map((c) => c.text).join('')
+    const savedFiles = existsSync(cleanImgDir) ? readdirSync(cleanImgDir) : []
+    const afterMatch = /Real: !\[after\]\(([^)]+)\)/.exec(guardText)
+    check('inline image rewriter leaves placeholders, inline code, and fenced code blocks untouched and saves only real prose images',
+      guardText.includes('Placeholder: ![doc](data:image/png;base64,<base64-data>)')
+      && guardText.includes('Inline: `![code](data:image/png;base64,' + TINY_PNG_B64 + ')`')
+      && guardText.includes('```markdown\n![fenced](data:image/png;base64,' + TINY_PNG_B64 + ')\n```')
+      && afterMatch !== null
+      && !afterMatch[1].startsWith('data:')
+      && existsSync(decodeURIComponent(afterMatch[1]))
+      && savedFiles.length === 1,
+      { guardText, savedFiles })
+    process.env.PIXEL_API_IMAGE_DIR = imgDir
   } finally {
     externalFetchHandler = null
     siteExtraHandler = null
