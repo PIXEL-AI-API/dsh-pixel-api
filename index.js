@@ -1789,12 +1789,83 @@ function markClaudeCache(messages, tools) {
   }
 }
 
+// DSH appends synthetic role:"user" messages (runtime-context, skill-catalog,
+// time-context, etc., wrapped in <system-reminder>...</system-reminder>) after
+// the real human message, and also invokes auxiliary calls like session-title
+// generation on the active model. Image models must ignore synthetic harness
+// reminders and handle title generation locally instead of generating images.
+const SYSTEM_REMINDER_BLOCK = /^\s*<system-reminder>[\s\S]*<\/system-reminder>\s*$/i
+const INLINE_SYSTEM_REMINDER = /<system-reminder>[\s\S]*?<\/system-reminder>/gi
+
+function stripReminderBlocks(blocks) {
+  return (blocks ?? []).filter((b) => !(b.type === 'text' && SYSTEM_REMINDER_BLOCK.test(String(b.text ?? ''))))
+}
+
+function cleanHumanText(blocks) {
+  return stripReminderBlocks(blocks)
+    .filter((b) => b.type === 'text')
+    .map((b) => String(b.text ?? '').replace(INLINE_SYSTEM_REMINDER, ''))
+    .join('')
+    .trim()
+}
+
+function isSyntheticUserMessage(message) {
+  if (!message || message.role !== 'user') return false
+  const kind = message.source?.kind
+  if (typeof kind === 'string' && kind.length > 0 && kind !== 'user') return true
+  const blocks = (message.content ?? []).filter((b) => b.type !== 'tool-result')
+  if (blocks.some((b) => b.type === 'image' && b.offloaded !== true)) return false
+  const raw = flattenText(blocks).trim()
+  return raw.length > 0 && cleanHumanText(blocks).length === 0
+}
+
+function isSessionTitleRequest(options) {
+  if (options?.purpose === 'session-title') return true
+  const msgs = options?.messages ?? []
+  if (msgs.length !== 1 || msgs[0]?.role !== 'user') return false
+  if (msgs[0]?.source?.kind === 'dsh-session-title-llm') return true
+  const text = flattenText(msgs[0].content ?? '')
+  return /^\s*(?:Generate|Update) the session title from this JSON /i.test(text)
+}
+
+function synthesizeImageSessionTitle(options) {
+  const raw = flattenText(options?.messages?.[0]?.content ?? '')
+  const nl = raw.indexOf('\n')
+  let candidate = ''
+  if (nl !== -1) {
+    try {
+      const payload = JSON.parse(raw.slice(nl + 1).trim())
+      const list = Array.isArray(payload)
+        ? payload
+        : (isRecord(payload) && Array.isArray(payload.messages) ? payload.messages : [])
+      const texts = list
+        .map((item) => (typeof item?.text === 'string' ? item.text.replace(INLINE_SYSTEM_REMINDER, '').trim() : ''))
+        .filter(Boolean)
+      if (texts.length > 0) {
+        candidate = texts[0]
+      } else if (isRecord(payload) && typeof payload.currentTitle === 'string' && !payload.currentTitle.trim().startsWith('![')) {
+        candidate = payload.currentTitle.trim()
+      }
+    } catch {
+      // ignore malformed JSON and fall back below
+    }
+  }
+  const clean = candidate
+    .replace(/[\r\n\t]+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .replace(/^["'`“”‘’]+|["'`“”‘’]+$/g, '')
+    .trim()
+  if (!clean) return '生图对话'
+  const chars = Array.from(clean)
+  return chars.length > 24 ? chars.slice(0, 24).join('') : clean
+}
+
 // Serialize one Harness chat request into the site's /pg/chat/completions body.
 // Also returns `sentOpenAiReplays` so request() can self-heal if an upstream
 // account rotation rejects encrypted reasoning. When `chatImageModel` is true
-// (e.g. gemini-nano-banana-*), DSH's coding-agent system prompt and tools are
-// omitted so the multimodal image model focuses purely on user turns and
-// reference images.
+// (e.g. gemini-nano-banana-*), DSH's coding-agent system prompt, synthetic
+// <system-reminder> messages, and tools are omitted so the multimodal image
+// model focuses purely on human turns and reference images.
 async function serializeRequest(options, group, images, opts) {
   const openaiReasoningReplay = typeof opts === 'boolean' ? opts : opts?.openaiReasoningReplay === true
   const rejectedOpenAiReplays = typeof opts === 'object' ? opts?.rejectedOpenAiReplays : undefined
@@ -1813,7 +1884,22 @@ async function serializeRequest(options, group, images, opts) {
     sentOpenAiReplays,
   }
   const sourceMessages = chatImageModel
-    ? (options.messages ?? []).filter((m) => m.role !== 'system' && m.role !== 'developer')
+    ? (options.messages ?? [])
+      .filter((m) => m.role !== 'system' && m.role !== 'developer' && m.role !== 'tool' && !isSyntheticUserMessage(m))
+      .map((m) => {
+        if (m.role === 'user') {
+          const cleaned = stripReminderBlocks((m.content ?? []).filter((b) => b.type !== 'tool-result'))
+            .map((b) => (b.type === 'text' ? { ...b, text: String(b.text ?? '').replace(INLINE_SYSTEM_REMINDER, '') } : b))
+            .filter((b) => b.type !== 'text' || b.text.trim().length > 0)
+          return { ...m, content: cleaned }
+        }
+        if (m.role === 'assistant') {
+          const textOnly = (m.content ?? []).filter((b) => b.type === 'text')
+          return { ...m, content: textOnly }
+        }
+        return m
+      })
+      .filter((m) => (m.content ?? []).length > 0)
     : options.messages
   messages.push(...await serializeMessages(sourceMessages, images, target))
 
@@ -2307,17 +2393,28 @@ function buildModelListEntry(provider, id, catalog) {
 }
 
 function extractImagePromptAndRefs(messages) {
-  let lastUser = null
-  for (let i = (messages?.length ?? 0) - 1; i >= 0; i--) {
-    if (messages[i]?.role === 'user') {
-      lastUser = messages[i]
-      break
+  const list = messages ?? []
+  // Collect real human user messages belonging to the latest turn (skipping DSH's
+  // trailing synthetic <system-reminder> user messages: runtime-context,
+  // skill-catalog, time-context, etc.).
+  const turnUsers = []
+  for (let i = list.length - 1; i >= 0; i--) {
+    const msg = list[i]
+    if (!msg) continue
+    if (msg.role === 'assistant') {
+      if (turnUsers.length > 0) break
+      continue
     }
+    if (msg.role !== 'user' || isSyntheticUserMessage(msg)) continue
+    const blocks = (msg.content ?? []).filter((b) => b.type !== 'tool-result')
+    const text = cleanHumanText(blocks)
+    const images = blocks.filter((b) => b.type === 'image' && b.offloaded !== true)
+    if (text.length === 0 && images.length === 0) continue
+    turnUsers.unshift({ text, images })
   }
-  if (!lastUser) return { prompt: '', imageBlocks: [] }
-  const blocks = (lastUser.content ?? []).filter((b) => b.type !== 'tool-result')
-  const prompt = flattenText(blocks).trim()
-  const imageBlocks = blocks.filter((b) => b.type === 'image' && b.offloaded !== true)
+  if (turnUsers.length === 0) return { prompt: '', imageBlocks: [] }
+  const prompt = turnUsers.map((u) => u.text).filter(Boolean).join('\n').trim()
+  const imageBlocks = turnUsers.flatMap((u) => u.images)
   return { prompt, imageBlocks }
 }
 
@@ -2607,7 +2704,21 @@ class PixelAdapter extends LlmAdapter {
 
   async *request(options, group, signal, onComment, openaiReasoningReplay) {
     const imageMode = inferModelImageMode(options.model, this.deps.catalog())
+    if (imageMode !== null && isSessionTitleRequest(options)) {
+      const title = synthesizeImageSessionTitle(options)
+      yield { type: 'block-start', index: 0, blockType: 'text' }
+      yield { type: 'text-delta', index: 0, text: title }
+      yield { type: 'block-end', index: 0, block: { type: 'text', text: title } }
+      yield { type: 'finish', reason: { kind: 'stop' } }
+      return
+    }
     if (imageMode === 'image-gen') {
+      if (typeof options.purpose === 'string' && options.purpose.length > 0) {
+        throw new LlmError(
+          `当前选中的生图模型不支持后台文本任务（${options.purpose}），请切换到对话模型后再试`,
+          'UNSUPPORTED_CONTENT',
+        )
+      }
       yield* this.requestImageGeneration(options, group, signal, onComment)
       return
     }

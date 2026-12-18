@@ -2692,6 +2692,118 @@ log('Image generation & local persistence')
       && savedFiles.length === 1,
       { guardText, savedFiles })
     process.env.PIXEL_API_IMAGE_DIR = imgDir
+
+    // 8j. DSH synthetic <system-reminder> user messages & auxiliary session-title/compaction calls.
+    {
+      let capturedPrompt = null
+      let imageHits = 0
+      siteExtraHandler = async (target, init) => {
+        if (target.pathname === '/pg/images/generations') {
+          imageHits += 1
+          capturedPrompt = JSON.parse(init.body).prompt
+          return json({ created: 1700000010, data: [{ b64_json: TINY_PNG_B64 }] }, 200, withRequestId)
+        }
+        return undefined
+      }
+      const sysReminderMsgs = [
+        { role: 'user', source: { kind: 'runtime-context' }, content: [textBlock('<system-reminder>\nCurrent working directory: "C:\\Users\\test"\n</system-reminder>')] },
+        { role: 'user', source: { kind: 'skill-catalog' }, content: [textBlock('<system-reminder>\nA skill is a reusable set of task-specific instructions.\n</system-reminder>')] },
+        { role: 'user', source: { kind: 'time-context' }, content: [textBlock('<system-reminder>\nTime sampled while preparing turn 1, step 1: 2026-12-18T16:19:22+08:00[Asia/Shanghai]\n</system-reminder>')] },
+      ]
+      const realChunks = await collect(llm.stream({
+        provider: 'pixel/default',
+        model: 'gpt-image-2.6-flare',
+        messages: [
+          { role: 'user', source: { kind: 'user' }, content: [textBlock('画一个codex动漫形象')] },
+          ...sysReminderMsgs,
+        ],
+      }))
+      const realText = realChunks.filter((c) => c.type === 'text-delta').map((c) => c.text).join('')
+      check('dedicated image model skips trailing DSH <system-reminder> user messages and uses real human prompt',
+        capturedPrompt === '画一个codex动漫形象' && realText.startsWith('![画一个codex动漫形象]('),
+        { capturedPrompt, realText })
+
+      // Multi-turn: only takes the latest real human turn, ignoring earlier turn and trailing reminders.
+      capturedPrompt = null
+      await collect(llm.stream({
+        provider: 'pixel/default',
+        model: 'gpt-image-2.6-flare',
+        messages: [
+          { role: 'user', source: { kind: 'user' }, content: [textBlock('画一只猫')] },
+          assistantSays('![画一只猫](C:/tmp/cat.png)'),
+          { role: 'user', source: { kind: 'user' }, content: [textBlock('画一只戴墨镜的柴犬')] },
+          ...sysReminderMsgs,
+        ],
+      }))
+      check('multi-turn dedicated image model uses only latest real human turn prompt',
+        capturedPrompt === '画一只戴墨镜的柴犬', capturedPrompt)
+
+      // Auxiliary session-title call on dedicated image model AND chat-image model: handled locally with zero HTTP calls.
+      const hitsBeforeTitle = imageHits
+      const chatCountBeforeTitle = chatBodies.length
+      const titleMsg = {
+        role: 'user',
+        source: { kind: 'dsh-session-title-llm' },
+        content: [textBlock('Generate the session title from this JSON array of human messages:\n[{"seq":9,"text":"画一个codex动漫形象"}]')],
+      }
+      const titleChunks = await collect(llm.stream({
+        provider: 'pixel/default',
+        model: 'gpt-image-2.6-flare',
+        purpose: 'session-title',
+        messages: [titleMsg],
+      }))
+      const titleText = titleChunks.filter((c) => c.type === 'text-delta').map((c) => c.text).join('')
+      const bananaTitleChunks = await collect(llm.stream({
+        provider: 'pixel/default',
+        model: 'gemini-nano-banana-3',
+        messages: [titleMsg],
+      }))
+      const bananaTitleText = bananaTitleChunks.filter((c) => c.type === 'text-delta').map((c) => c.text).join('')
+      check('session-title request on image models synthesizes clean plain-text title locally without network calls',
+        imageHits === hitsBeforeTitle
+        && chatBodies.length === chatCountBeforeTitle
+        && titleText === '画一个codex动漫形象'
+        && bananaTitleText === '画一个codex动漫形象'
+        && finishOf(titleChunks)?.kind === 'stop',
+        { imageHits, hitsBeforeTitle, chatDelta: chatBodies.length - chatCountBeforeTitle, titleText, bananaTitleText })
+
+      // Non-title auxiliary purpose (e.g. compaction) on dedicated image model fails cleanly without billing an image.
+      const compFin = finishOf(await collect(llm.stream({
+        provider: 'pixel/default',
+        model: 'gpt-image-2.6-flare',
+        purpose: 'compaction',
+        messages: [userSays('Summarize this conversation')],
+      })))
+      check('non-title auxiliary purpose on dedicated image model fails cleanly without calling /pg/images/generations',
+        imageHits === hitsBeforeTitle && compFin?.kind === 'error' && compFin.failure?.code === 'UNSUPPORTED_CONTENT',
+        { imageHits, hitsBeforeTitle, compFin })
+
+      // Chat-image model (gemini-nano-banana-3) also strips synthetic <system-reminder> user messages and tool-call history.
+      const beforeBananaClean = chatBodies.length
+      chat = () => sse([choice({ content: 'ok' }), choice({}, 'stop'), usage, '[DONE]'])
+      await collect(llm.stream({
+        provider: 'pixel/default',
+        model: 'gemini-nano-banana-3',
+        messages: [
+          { role: 'user', source: { kind: 'user' }, content: [textBlock('之前的问题')] },
+          { role: 'assistant', source: { kind: 'model', provider: 'pixel/default', model: 'claude-sonnet-4' }, content: [
+            { type: 'text', text: '好的' },
+            { type: 'tool-call', id: 'call_old', name: 'bash', arguments: '{}' },
+          ] },
+          { role: 'tool', toolCallId: 'call_old', content: [textBlock('tool output')] },
+          { role: 'user', source: { kind: 'user' }, content: [textBlock('画一个codex动漫形象')] },
+          ...sysReminderMsgs,
+        ],
+      }))
+      const bananaCleanMsgs = chatBodies[beforeBananaClean]?.messages ?? []
+      check('chat-image model strips synthetic <system-reminder> user messages, tool messages, and assistant tool_calls',
+        bananaCleanMsgs.length === 3
+        && bananaCleanMsgs[0].role === 'user' && bananaCleanMsgs[0].content === '之前的问题'
+        && bananaCleanMsgs[1].role === 'assistant' && bananaCleanMsgs[1].content === '好的' && !('tool_calls' in bananaCleanMsgs[1])
+        && bananaCleanMsgs[2].role === 'user' && bananaCleanMsgs[2].content === '画一个codex动漫形象',
+        bananaCleanMsgs)
+      siteExtraHandler = null
+    }
   } finally {
     externalFetchHandler = null
     siteExtraHandler = null
