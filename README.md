@@ -39,7 +39,7 @@ https://github.com/PIXEL-AI-API/dsh-pixel-api#v0.1.0
 
 - **筛选与排序栏**：支持按「全部 / 收藏 / 推荐」筛选分组，以及按「默认排序 / 按推荐 / 按倍率」排序；收藏的分组自动置顶，暂未开放的分组自动沉底。
 - **左栏**：模型分组，每行显示房间收藏星标（可直接点击收藏/取消收藏）、分组名、计费倍率（`×0.25`，低于 1 绿色、高于 1 橙色）、分组 ID（`ID: xxx`），以及主站广场标签（「推荐」、近期异常告警标「异常」、暂未开放置灰与「下次开放 HH:MM」）；顶部搜索框可按分组名、分组 ID、简介、提供方或模型名搜索。
-- **右栏**：顶部展示该分组的口碑与可用性指标（评分、24 小时可用率、延迟、缓存命中率、推荐标签）；若该分组暂未开放或存在近期异常，会显示醒目的顶部提示横幅；模型列表自动按主站 `/api/pricing` 的 `supported_endpoint_types` 过滤掉生图/视频/向量/重排等非对话模型，并按主站 `model_order`（推荐优先）排序；底部一行是推理等级（该模型支持时）。
+- **右栏**：顶部展示该分组的口碑与可用性指标（评分、24 小时可用率、延迟、缓存命中率、推荐标签）；若该分组暂未开放或存在近期异常，会显示醒目的顶部提示横幅；模型列表自动按主站 `/api/pricing` 过滤掉视频/音频/向量/重排/搜索工具等不适合聊天框的模型，保留对话模型与生图模型（生图模型带「生图 / Image」角标并隐藏不适用的推理等级），并按主站 `model_order`（推荐优先）排序；底部一行是推理等级（对话模型支持时）。
 
 键盘：`↑`/`↓` 选模型，`Alt` + `←`/`→` 切换分组，`Enter` 确认，`Esc` 关闭。菜单文字随 Harness 的界面语言显示中文或英文。
 
@@ -62,6 +62,10 @@ https://github.com/PIXEL-AI-API/dsh-pixel-api#v0.1.0
 ## 支持的能力
 
 - **文本与工具调用**：标准的对话、多轮工具调用、思考内容回传。工具结果按 OpenAI 的 `tool` 消息发送，紧跟在发起调用的那条回复之后；无参工具调用的空参数自动规范化为 `{}`；工具结果里的图片随后以一条 user 消息附上。声明 `systemPromptUpdate: 'in-history'` 保护对话中途的 Prompt Cache 前缀，并兼容 Harness 0.3.0 的 `developer` 角色消息（按会话内 `system` 消息转发，跳过工具变更元信息块）。
+- **直接生图与图生图编辑**：在模型菜单中选中带「生图」角标的模型后，直接输入画面描述即可在聊天框中出图并支持点击大图预览；附上参考图后再输入修改要求，即可自动走图生图编辑接口。
+  - **专用生图模型**（`gpt-image-*`、`doubao-seedream-*`、`grok-imagine-image*`、`muse-image`、`MiniMax-Image` 等）：无附图时走主站免 Key 的 `POST /pg/images/generations`，附参考图时走 `POST /pg/images/edits`（`multipart/form-data`），通过 `New-Api-Group` 请求头按所选分组扣钱包余额。
+  - **原生多模态生图模型**（`gemini-nano-banana-*` 等）：走 `POST /pg/chat/completions`，自动剥离编码工具定义与系统提示，并流式截获内联 `data:image/...` Base64 落盘改写。
+  - **本地落盘与上下文保护**：生成的图片（含 `b64_json`、内联 Base64 与受 SSRF 校验保护的公网图片链接）统一保存到 `~/.dsh/pixel-api/generated/`，以 DSH 原生支持的本地文件路径 Markdown 输出，重开软件历史记录里的图片依然可见，且不会把数 MB Base64 写进对话上下文；插件同时过滤 DSH 注入的 `<system-reminder>` 提醒消息，并在本地零开销合成生图会话标题，避免后台标题任务误触发额外生图扣费。
 - **图片输入与自动卸载**：带图片的消息按 OpenAI `image_url` 数据 URL 发给主站，由主站转发给所选分组的上游模型。图片按 Harness 附件策略归一化（默认上限 1M 像素、约 1.5 MB），同时兼容 Harness 0.2（`maxBytes`）与 0.3（`maxImageBytes` / `imageTargetBytes` 及 `imageRequestTarget`）；单次请求内联图片总 Base64 体积超过 20 MiB 时，插件自动返回 `IMAGE_OFFLOAD_REQUIRED` 触发 Harness 卸载最早的历史截图并无感重试，避免长会话撞上 413 报错；工作区存在本地图片路径时一并附带只读句柄方便工具访问。
 - **推理等级**：模型菜单底部提供 `Minimal / Low / Medium / High / Xhigh / Max` 六档，选中后以 `reasoning_effort` 字段发给主站，由主站转换成各上游模型的格式（Claude 的 `output_config.effort`、Gemini 的 `thinkingConfig`、OpenAI 直传）。**不选则不发该字段**，由上游使用自己的默认强度；若选中了档位但所选模型不支持 `reasoning_effort` 并被上游 400 拒绝，插件会自动剥离该字段静默重发一次。
 - **上下文窗口（零配置自动识别）**：插件按主流模型家族内置上下文容量（如 Gemini 2/3/4 为 1M、Claude 4.6/5 为 1M、Claude 4.5 及更早为 200K、GPT-5 为 400K、GPT-5.4/6 为 272K、GPT-4o / DeepSeek V3 为 128K、o1/o3/o4 为 200K，其余未知模型默认 272K），无需手动配置；遇到实际更紧的上游窗口时，Harness 内置压缩也会捕获 `CONTEXT_WINDOW_EXCEEDED` 自动压缩重试。旧配置里手动写过 `contextWindow` / `contextWindows` 的用户仍完全向后兼容。
